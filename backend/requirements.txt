@@ -1,0 +1,33 @@
+# VoiceBox backend dependencies (Python 3.12).
+# Installed by setup_env.sh via `uv pip install`.
+
+# HTTP server
+fastapi>=0.110
+uvicorn>=0.29
+python-multipart>=0.0.9
+
+# Inference
+torch>=2.3
+torchaudio>=2.3
+# Kept below 5.0: kokoro, Bark, SpeechT5 and VITS are verified against the 4.x line.
+transformers>=4.46,<5
+accelerate>=0.30
+sentencepiece>=0.2
+huggingface_hub>=0.25
+
+# Dedicated engines
+kokoro>=0.9
+misaki[en]>=0.9
+# misaki's English G2P needs the spaCy model en_core_web_sm; setup_env.sh installs it
+# (best effort, multiple mirrors). pip lets spaCy self-heal at runtime if that failed.
+pip
+
+# Audio / numerics
+numpy>=1.26
+scipy>=1.11
+soundfile>=0.12
+librosa>=0.10
+
+# Tests
+pytest>=8
+httpx>=0.27

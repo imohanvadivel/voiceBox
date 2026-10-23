@@ -1,0 +1,21 @@
+# Swift / build output
+.build/
+build/
+.swiftpm/
+*.xcodeproj/
+xcuserdata/
+DerivedData/
+
+# Python
+.venv*/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local model cache used in development
+.hf-dev/
+
+# macOS
+.DS_Store
