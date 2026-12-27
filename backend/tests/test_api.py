@@ -25,9 +25,11 @@ class FakeTTS:
     def __init__(self, model):
         self.model = model
         self.calls: list[str] = []
+        self.kwargs: list[dict] = []
 
-    def synthesize(self, text, voice=None, speed=1.0, language=None):
+    def synthesize(self, text, voice=None, speed=1.0, language=None, params=None):
         self.calls.append(text)
+        self.kwargs.append({"voice": voice, "speed": speed, "language": language, "params": params})
         n = int(self.sample_rate * 0.1)
         t = np.arange(n, dtype=np.float32) / self.sample_rate
         return (0.3 * np.sin(2 * np.pi * 440 * t)).astype(np.float32), self.sample_rate
@@ -40,9 +42,11 @@ class FakeSTT:
     def __init__(self, model):
         self.model = model
         self.last_audio = None
+        self.last_kwargs = None
 
-    def transcribe(self, audio, language=None, timestamps=False, task="transcribe"):
+    def transcribe(self, audio, language=None, timestamps=False, task="transcribe", params=None):
         self.last_audio = audio
+        self.last_kwargs = {"language": language, "timestamps": timestamps, "task": task, "params": params}
         segs = [{"start": 0.0, "end": 0.5, "text": " hello "}] if timestamps else []
         return {"text": " hello world ", "language": language or "en", "segments": segs}
 
@@ -57,7 +61,13 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("VOICEBOX_DEVICE", "cpu")
 
+    # Capability resolution is pure metadata (no weights): the stub uses the real code.
+    from voicebox_backend import engines as real_engines
+    from voicebox_backend.engines import kokoro_engine, transformers_tts, whisper_engine  # noqa: F401
+
     engines = types.ModuleType("voicebox_backend.engines")
+    engines.capabilities = real_engines.capabilities
+    engines.validate_params = real_engines.validate_params
     engines.loaded = {}
     engines.unloaded = []
 
@@ -79,6 +89,7 @@ def env(tmp_path, monkeypatch):
         return [], None
 
     engines.get_engine = get_engine
+    engines.loaded_model_ids = lambda: list(engines.loaded)
     engines.unload = unload
     engines.unload_all = unload_all
     engines.list_voices = list_voices
@@ -217,7 +228,185 @@ def test_catalog_online_annotates(client, monkeypatch):
     assert not models["org/remote"]["supported"]
     assert not models["org/gguf-tts"]["supported"]
     supported = client.get("/models/catalog?task=tts&supported_only=true").json()["models"]
-    assert all(m["supported"] for m in supported)
+    assert supported and all(m["supported"] for m in supported)
+    assert {m["id"] for m in supported} == {"hexgrad/Kokoro-82M", "hexgrad/Kokoro-82M-v1.1-zh",
+                                            "facebook/mms-tts-fra", "org/some-tts"}
+
+
+def _paged_hub(monkeypatch, rows_by_filter, page_size=3):
+    """Fake HfApi whose list_models yields `rows` lazily, counting how many were consumed."""
+    from voicebox_backend import registry
+
+    state = {"calls": [], "consumed": 0}
+
+    def list_models(**kwargs):
+        state["calls"].append(kwargs)
+        assert kwargs.get("limit") is None, "the catalog must page through the Hub, not cap it"
+        for row in rows_by_filter(kwargs):
+            state["consumed"] += 1
+            yield row
+
+    monkeypatch.setattr(registry, "_hub_api", lambda: types.SimpleNamespace(list_models=list_models))
+    registry.clear_caches()
+    return state
+
+
+def _row(id, library_name="transformers", tags=("transformers", "vits"), pipeline_tag="text-to-speech"):
+    return types.SimpleNamespace(id=id, library_name=library_name, tags=list(tags), pipeline_tag=pipeline_tag,
+                                 gated=False, downloads=1, likes=0, safetensors=None, config=None)
+
+
+def test_catalog_pages_through_everything_with_cursor(client, monkeypatch):
+    rows = []
+    for i in range(130):
+        rows.append(_row(f"org/vits-{i:03d}"))
+        if i % 3 == 0:
+            rows.append(_row(f"org/remote-{i:03d}", tags=("transformers", "vits", "custom_code")))
+    state = _paged_hub(monkeypatch, lambda kwargs: iter(rows))
+
+    seen, cursor, pages = [], None, 0
+    while True:
+        params = {"task": "tts", "supported_only": "true", "limit": 50}
+        if cursor:
+            params["cursor"] = cursor
+        body = client.get("/models/catalog", params=params).json()
+        assert body["offline"] is False
+        seen += [m["id"] for m in body["models"]]
+        pages += 1
+        cursor = body["next_cursor"]
+        if cursor is None:
+            break
+        # Lazy: a page never consumes far more of the Hub listing than it needs.
+        assert state["consumed"] < len(rows)
+    vits = [r.id for r in rows if r.id.startswith("org/vits")]
+    # Official Kokoro checkpoints aren't tagged transformers; they're merged first.
+    assert seen[:2] == ["hexgrad/Kokoro-82M", "hexgrad/Kokoro-82M-v1.1-zh"]
+    assert seen[2:] == vits  # every supported model, in Hub order, no duplicates, no cap
+    assert pages == 3
+    assert all(call["filter"] == "transformers" for call in state["calls"])
+    assert len(state["calls"]) == 1  # one iterator shared by all pages of the query
+
+
+def test_supported_search_keeps_every_kokoro_checkpoint_once(client, monkeypatch):
+    rows = [
+        _row("hexgrad/Kokoro-82M-v1.1-zh", library_name=None, tags=("text-to-speech", "zh")),  # already merged
+        _row("someone/kokoro-onnx", library_name=None, tags=("onnx",)),
+        _row("org/vits-style"),
+    ]
+    state = _paged_hub(monkeypatch, lambda kwargs: iter(rows))
+    params = {"task": "tts", "search": "kokoro", "supported_only": "true", "limit": 2}
+    first = client.get("/models/catalog", params=params).json()
+    assert [m["id"] for m in first["models"]] == ["hexgrad/Kokoro-82M", "hexgrad/Kokoro-82M-v1.1-zh"]
+    zh = first["models"][1]
+    assert zh["supported"] and zh["engine"] == "kokoro" and zh["task"] == "tts" and zh["has_voices"]
+    second = client.get("/models/catalog", params={**params, "cursor": first["next_cursor"]}).json()
+    assert [m["id"] for m in second["models"]] == ["org/vits-style"], second
+    assert second["next_cursor"] is None, second
+    assert state["calls"][0]["filter"] == "transformers"
+    only_zh = client.get("/models/catalog", params={**params, "search": "v1.1"}).json()["models"]
+    assert [m["id"] for m in only_zh][:1] == ["hexgrad/Kokoro-82M-v1.1-zh"]
+    stt = client.get("/models/catalog", params={**params, "task": "stt"}).json()["models"]
+    assert not any("Kokoro" in m["id"] for m in stt)
+
+
+def test_catalog_cursor_survives_expiry_and_rejects_garbage(client, monkeypatch):
+    from voicebox_backend import registry
+
+    rows = [_row(f"org/vits-{i}") for i in range(10)]
+    _paged_hub(monkeypatch, lambda kwargs: iter(rows))
+    first = client.get("/models/catalog", params={"task": "tts", "search": "vits", "limit": 4,
+                                                  "supported_only": "true"}).json()
+    assert [m["id"] for m in first["models"]] == [f"org/vits-{i}" for i in range(4)]
+    registry.clear_caches()  # server state gone: the offset is re-derived
+    second = client.get("/models/catalog", params={"task": "tts", "search": "vits", "limit": 4,
+                                                   "supported_only": "true", "cursor": first["next_cursor"]}).json()
+    assert [m["id"] for m in second["models"]] == [f"org/vits-{i}" for i in range(4, 8)]
+    third = client.get("/models/catalog", params={"task": "tts", "search": "vits", "limit": 4,
+                                                  "supported_only": "true", "cursor": second["next_cursor"]}).json()
+    assert [m["id"] for m in third["models"]] == ["org/vits-8", "org/vits-9"] and third["next_cursor"] is None
+    assert client.get("/models/catalog", params={"task": "tts", "cursor": "abc:xyz"}).status_code == 400
+
+
+def test_catalog_deadline_returns_partial_page(client, monkeypatch):
+    from voicebox_backend import registry
+
+    def slow(kwargs):
+        for i in range(100):
+            if i == 3:
+                time.sleep(0.6)
+            yield _row(f"org/vits-{i}")
+
+    _paged_hub(monkeypatch, slow)
+    monkeypatch.setattr(registry, "_CATALOG_TIMEOUT", 0.3)
+    body = client.get("/models/catalog", params={"task": "tts", "limit": 50}).json()
+    assert body["offline"] is False and 1 <= len(body["models"]) < 50
+    assert body["next_cursor"] is not None
+    time.sleep(0.5)  # let the worker finish its pending row
+    more = client.get("/models/catalog", params={"task": "tts", "limit": 50, "cursor": body["next_cursor"]}).json()
+    ids = [m["id"] for m in body["models"]] + [m["id"] for m in more["models"]]
+    assert len(ids) == len(set(ids)) and ids[0] == "org/vits-0"
+
+
+def test_concurrent_first_pages_and_mid_listing_timeouts_keep_a_cursor(client, monkeypatch):
+    """`next_cursor` is null only once the Hub listing is truly exhausted."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import requests
+
+    from voicebox_backend import registry
+
+    rows = [_row(f"org/vits-{i:03d}") for i in range(300)]
+    state = {"listings": 0}
+
+    def listing(kwargs):
+        state["listings"] += 1
+        first = state["listings"] == 1
+        time.sleep(0.2)  # a slow first Hub response, so identical requests overlap
+        for i, row in enumerate(rows):
+            if first and i == 50:
+                raise requests.exceptions.ReadTimeout("read timed out")  # socket timeout mid-listing
+            yield row
+
+    _paged_hub(monkeypatch, listing)
+    params = {"task": "tts", "sort": "downloads", "supported_only": True, "limit": 40}
+    # The sheet's reload on appear and on backend-ready race with identical first-page requests.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        bodies = list(pool.map(lambda _: registry.catalog(**params), range(2)))
+    for body in bodies:
+        assert body["offline"] is False and len(body["models"]) == 40 and body["next_cursor"]
+    assert bodies[0]["next_cursor"] == bodies[1]["next_cursor"]
+    seen = [m["id"] for m in bodies[0]["models"]]
+    cursor = bodies[0]["next_cursor"]
+    # The listing breaks after 50 rows: a partial page that still resumes, then a replayed listing.
+    partial = registry.catalog(**params, cursor=cursor)
+    assert partial["offline"] is False and partial["next_cursor"] and 0 < len(partial["models"]) < 40
+    cursor = partial["next_cursor"]
+    seen += [m["id"] for m in partial["models"]]
+    while cursor:
+        body = registry.catalog(**params, cursor=cursor)
+        assert body["offline"] is False and (body["models"] or body["next_cursor"] is None)
+        seen += [m["id"] for m in body["models"]]
+        cursor = body["next_cursor"]
+    assert seen == ["hexgrad/Kokoro-82M", "hexgrad/Kokoro-82M-v1.1-zh"] + [r.id for r in rows]
+
+
+def test_catalog_later_page_offline_keeps_cursor(client, monkeypatch):
+    rows = [_row(f"org/vits-{i}") for i in range(6)]
+    fail = {"on": False}
+
+    def listing(kwargs):
+        for i, row in enumerate(rows):
+            if fail["on"] and i >= 2:
+                raise OSError("network down")
+            yield row
+
+    _paged_hub(monkeypatch, listing)
+    first = client.get("/models/catalog", params={"task": "tts", "limit": 2}).json()
+    fail["on"] = True
+    from voicebox_backend import registry
+    registry.clear_caches()
+    body = client.get("/models/catalog", params={"task": "tts", "limit": 2, "cursor": first["next_cursor"]}).json()
+    assert body["offline"] is True and body["models"] == [] and body["next_cursor"] == first["next_cursor"]
 
 
 def test_detect_support_rules():
@@ -307,6 +496,66 @@ def test_voices_and_unload(client, env):
     assert "hexgrad/Kokoro-82M" in env.engines.unloaded
 
 
+def test_load_and_loaded_models(client, env):
+    assert client.get("/models/loaded").json() == {"models": []}
+    # Not installed yet → 409, nothing loaded.
+    assert client.post("/models/facebook/mms-tts-eng/load").status_code == 409
+    fake_install(env.hub, "facebook/mms-tts-eng", {"config.json": b'{"model_type":"vits"}', "model.safetensors": b"w"})
+    from voicebox_backend import registry
+    registry.clear_caches()
+    r = client.post("/models/facebook/mms-tts-eng/load")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["loaded"] is True and body["model_id"] == "facebook/mms-tts-eng"
+    assert body["load_seconds"] >= 0
+    assert client.get("/models/loaded").json() == {"models": ["facebook/mms-tts-eng"]}
+    client.post("/models/facebook/mms-tts-eng/unload")
+    assert client.get("/models/loaded").json() == {"models": []}
+    assert client.post("/models/nope/missing/load").status_code == 404
+
+
+def test_idle_models_are_unloaded_but_never_mid_request(client, env, monkeypatch):
+    import threading
+
+    from voicebox_backend import registry, server
+
+    monkeypatch.setenv("VOICEBOX_IDLE_UNLOAD_SECONDS", "60")
+    fake_install(env.hub, "facebook/mms-tts-eng", {"config.json": b'{"model_type":"vits"}', "model.safetensors": b"w"})
+    registry.clear_caches()
+    assert client.post("/models/facebook/mms-tts-eng/load").status_code == 200
+    now = time.monotonic()
+    unloaded, due = server.unload_idle_models(now=now)
+    assert unloaded == [] and 0 < due <= 60  # just used: due within the idle window
+
+    # A request in flight holds the inference lock: the idle check waits and then re-checks.
+    release = threading.Event()
+
+    def busy():
+        with server._inference_lock:  # what _run_locked does around a request
+            release.wait(1)
+            server._last_used["facebook/mms-tts-eng"] = time.monotonic()
+
+    worker = threading.Thread(target=busy)
+    worker.start()
+    time.sleep(0.05)
+    server._last_used["facebook/mms-tts-eng"] = now - 120
+    result: list = []
+    checker = threading.Thread(target=lambda: result.append(server.unload_idle_models()))
+    checker.start()
+    time.sleep(0.1)
+    assert checker.is_alive() and "facebook/mms-tts-eng" in env.engines.loaded
+    release.set()
+    worker.join()
+    checker.join()
+    assert result[0][0] == [] and "facebook/mms-tts-eng" in env.engines.loaded
+
+    server._last_used["facebook/mms-tts-eng"] = time.monotonic() - 120
+    assert server.unload_idle_models()[0] == ["facebook/mms-tts-eng"]
+    assert client.get("/models/loaded").json() == {"models": []}
+    monkeypatch.setenv("VOICEBOX_IDLE_UNLOAD_SECONDS", "0")
+    assert server.unload_idle_models() == ([], None)
+
+
 def test_delete_model(client, env):
     fake_install(env.hub, "facebook/mms-tts-eng", {"config.json": b"{}", "model.safetensors": b"q" * 4096})
     r = client.delete("/models/facebook/mms-tts-eng")
@@ -390,3 +639,129 @@ def test_download_cancel(client, env, monkeypatch):
     assert cancelled["status"] == "cancelled"
     time.sleep(0.2)
     assert client.get(f"/downloads/{job['id']}").json()["job"]["status"] == "cancelled"
+
+
+# --------------------------------------------------------------------------- capabilities + params
+
+def test_capabilities_for_every_curated_model(client):
+    from voicebox_backend import registry
+
+    for model in registry.curated_models():
+        r = client.get(f"/models/{model['id']}/capabilities")
+        assert r.status_code == 200, (model["id"], r.text)
+        body = r.json()
+        assert set(body) == {"model_id", "engine", "task", "parameters", "samples"}
+        assert body["model_id"] == model["id"] and body["engine"] == model["engine"]
+        assert body["task"] == model["task"]
+        ids = [p["id"] for p in body["parameters"]]
+        assert len(ids) == len(set(ids))
+        assert not {"voice", "language"} & set(ids)
+        if model["task"] == "tts":
+            assert body["samples"], model["id"]
+        else:
+            assert "timestamps" in ids
+
+
+def test_capabilities_resolve_voice_and_language(client):
+    us = client.get("/models/hexgrad/Kokoro-82M/capabilities").json()
+    gb = client.get("/models/hexgrad/Kokoro-82M/capabilities", params={"voice": "bm_george"}).json()
+    es = client.get("/models/hexgrad/Kokoro-82M/capabilities", params={"voice": "ef_dora"}).json()
+    lang = client.get("/models/hexgrad/Kokoro-82M/capabilities",
+                      params={"voice": "af_heart", "language": "fr-fr"}).json()
+    assert "kˈOkəɹO" in us["samples"][0]["text"]
+    assert "kˈQkəɹQ" in gb["samples"][0]["text"]
+    assert [p["id"] for p in us["parameters"]] == ["speed"]
+    for body in (es, lang):
+        assert not any("[" in s["text"] for s in body["samples"])
+    assert es["samples"][0]["text"].startswith("¡Hola!")
+    assert lang["samples"][0]["text"].startswith("Bonjour")
+
+
+def test_capabilities_read_installed_config_without_loading(client, env):
+    fake_install(env.hub, "facebook/mms-tts-eng", {
+        "config.json": b'{"model_type":"vits","noise_scale":0.5,"noise_scale_duration":0.7}',
+        "tokenizer_config.json": b'{"normalize":true,"phonemize":false,"is_uroman":false}',
+        "model.safetensors": b"w",
+    })
+    body = client.get("/models/facebook/mms-tts-eng/capabilities").json()
+    defaults = {p["id"]: p["default"] for p in body["parameters"]}
+    assert defaults["noise_scale"] == 0.5 and defaults["noise_scale_duration"] == 0.7
+    assert not env.engines.loaded  # nothing was loaded
+
+
+def test_capabilities_unknown_and_unsupported(client, env):
+    fake_install(env.hub, "someone/chat-llm", {"config.json": b'{"model_type":"llama"}', "model.safetensors": b"w"})
+    r = client.get("/models/nobody/nothing/capabilities")
+    assert r.status_code == 404 and r.json()["detail"] == "Unknown model 'nobody/nothing'."
+    r = client.get("/models/someone/chat-llm/capabilities")
+    assert r.status_code == 422
+    assert r.json()["detail"].startswith("chat-llm isn't supported:")
+
+
+def _install_mms(env):
+    fake_install(env.hub, "facebook/mms-tts-eng", {"config.json": b'{"model_type":"vits"}', "model.safetensors": b"w"})
+
+
+def test_tts_params_validated_in_plain_language(client, env):
+    _install_mms(env)
+
+    def post(params, **extra):
+        return client.post("/tts", json={"model_id": "facebook/mms-tts-eng", "text": "Hello.", "params": params, **extra})
+
+    r = post({"x": 1})
+    assert r.status_code == 422 and r.json() == {"detail": "Unknown setting 'x' for MMS English."}
+    r = post({"noise_scale": 3})
+    assert r.status_code == 422 and r.json()["detail"] == "Expressiveness must be between 0 and 1.5."
+    r = post({"seed": 1.5})
+    assert r.status_code == 422 and r.json()["detail"] == "Seed must be a whole number."
+    r = post({"noise_scale": "loud"})
+    assert r.status_code == 422 and r.json()["detail"] == "Expressiveness must be a number."
+    r = post([1, 2])
+    assert r.status_code == 422 and r.json()["detail"] == "Settings must be a JSON object."
+    assert not env.engines.loaded  # rejected before any model load
+
+
+def test_tts_params_reach_the_engine(client, env):
+    _install_mms(env)
+    r = client.post("/tts", json={
+        "model_id": "facebook/mms-tts-eng", "text": "Hello there.", "speed": 1.2,
+        "params": {"noise_scale": "0.8", "seed": "42", "noise_scale_duration": None, "speed": 1.5},
+    })
+    assert r.status_code == 200, r.text
+    call = env.engines.loaded["facebook/mms-tts-eng"].kwargs[-1]
+    assert call["speed"] == 1.5  # params.speed wins over the top-level field
+    assert call["params"] == {"noise_scale": 0.8, "seed": 42}
+
+    # Without params the request works exactly as before.
+    r = client.post("/tts", json={"model_id": "facebook/mms-tts-eng", "text": "Hello.", "speed": 1.2})
+    assert r.status_code == 200
+    call = env.engines.loaded["facebook/mms-tts-eng"].kwargs[-1]
+    assert call["speed"] == 1.2 and call["params"] == {}
+
+
+def test_stt_params_form_field(client, env):
+    fake_install(env.hub, "openai/whisper-tiny", {"config.json": b'{"model_type":"whisper"}', "model.safetensors": b"m"})
+
+    def post(**data):
+        return client.post("/stt", files={"file": ("clip.wav", wav_bytes(), "audio/wav")},
+                           data={"model_id": "openai/whisper-tiny", **data})
+
+    r = post(params='{"timestamps": "word", "num_beams": "2", "initial_prompt": "  Kokoro, VoiceBox "}')
+    assert r.status_code == 200, r.text
+    kw = env.engines.loaded["openai/whisper-tiny"].last_kwargs
+    assert kw["timestamps"] is True
+    assert kw["params"] == {"timestamps": "word", "num_beams": 2, "initial_prompt": "Kokoro, VoiceBox"}
+
+    r = post(timestamps="true", params='{"timestamps": "none"}')
+    assert r.status_code == 200 and r.json()["segments"] == []
+    assert env.engines.loaded["openai/whisper-tiny"].last_kwargs["timestamps"] is False
+
+    assert post(params="").status_code == 200
+    r = post(params="{not json")
+    assert r.status_code == 422 and r.json()["detail"] == "Settings must be a JSON object."
+    r = post(params='{"beam": 3}')
+    assert r.status_code == 422 and r.json()["detail"] == "Unknown setting 'beam' for Whisper Tiny."
+    r = post(params='{"num_beams": 9}')
+    assert r.status_code == 422 and r.json()["detail"] == "Beam size must be between 1 and 5."
+    r = post(params='{"timestamps": "chars"}')
+    assert r.status_code == 422 and r.json()["detail"] == "Timestamps must be one of 'none', 'segment', 'word'."

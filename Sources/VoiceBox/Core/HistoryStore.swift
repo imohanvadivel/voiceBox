@@ -16,6 +16,8 @@ struct HistoryEntry: Codable, Identifiable, Hashable, Sendable {
     var text: String
     var modelID: String
     var voice: String?
+    /// Display name of `voice` when the take was made (older entries have only the ID).
+    var voiceName: String?
     /// Absolute path to the audio file. TTS audio lives in the history dir; STT may point to a copied recording.
     var audioPath: String?
     var createdAt: Date
@@ -25,13 +27,14 @@ struct HistoryEntry: Codable, Identifiable, Hashable, Sendable {
     var speed: Double?
 
     init(id: UUID = UUID(), kind: HistoryKind, text: String, modelID: String, voice: String? = nil,
-         audioPath: String? = nil, createdAt: Date = Date(), duration: Double? = nil,
+         voiceName: String? = nil, audioPath: String? = nil, createdAt: Date = Date(), duration: Double? = nil,
          language: String? = nil, speed: Double? = nil) {
         self.id = id
         self.kind = kind
         self.text = text
         self.modelID = modelID
         self.voice = voice
+        self.voiceName = voiceName
         self.audioPath = audioPath
         self.createdAt = createdAt
         self.duration = duration
@@ -48,12 +51,19 @@ struct HistoryEntry: Codable, Identifiable, Hashable, Sendable {
 }
 
 /// Persists generated speech / transcriptions to `<appsupport>/history/history.json`.
+///
+/// Every speech take is kept (the Speak panel lists them in its history pane until the user deletes
+/// them); only the newest transcript is kept. Launch drops speech entries whose audio is gone, older
+/// transcripts, and leftover audio files no entry references.
 @MainActor
 final class HistoryStore: ObservableObject {
     /// Newest first.
     @Published private(set) var entries: [HistoryEntry] = []
 
     private let indexURL: URL
+    /// True once the index was read (or written) successfully. Until then the app can't tell which
+    /// audio files are referenced, so launch pruning leaves the history directory's files alone.
+    private var indexIsTrusted = false
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
         e.dateEncodingStrategy = .iso8601
@@ -66,10 +76,38 @@ final class HistoryStore: ObservableObject {
         return d
     }()
 
-    init(indexURL: URL = AppPaths.historyIndex) {
+    init(indexURL: URL = AppPaths.historyIndex, pruneOnLoad: Bool = true) {
         self.indexURL = indexURL
         load()
+        if pruneOnLoad { pruneOnLaunch() }
     }
+
+    /// Keeps every speech take whose audio still exists and the newest transcript; deletes every
+    /// other entry and any audio file in the history directory that no kept entry references.
+    /// Unreferenced audio is only swept when the index was read successfully (a missing or
+    /// unreadable index references nothing), and never if a backed-up unreadable index names it.
+    func pruneOnLaunch() {
+        let indexWasRead = indexIsTrusted
+        var keep = Set(entries.filter { $0.kind == .tts && $0.audioExists }.map(\.id))
+        if let transcript = entries.first(where: { $0.kind == .stt }) { keep.insert(transcript.id) }
+        let stale = Set(entries.map(\.id)).subtracting(keep)
+        if !stale.isEmpty { delete(ids: stale) }
+
+        guard indexWasRead else { return }
+        let referenced = Set(entries.compactMap { $0.audioURL?.standardizedFileURL.path })
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
+        let backupPrefix = indexURL.deletingPathExtension().lastPathComponent + ".corrupt-"
+        let backups = files.filter { $0.lastPathComponent.hasPrefix(backupPrefix) }
+            .compactMap { try? String(contentsOf: $0, encoding: .utf8) }
+        for file in files where Self.audioExtensions.contains(file.pathExtension.lowercased()) {
+            guard !referenced.contains(file.standardizedFileURL.path),
+                  !backups.contains(where: { $0.contains(file.lastPathComponent) }) else { continue }
+            try? fm.removeItem(at: file)
+        }
+    }
+
+    private static let audioExtensions: Set<String> = ["wav", "m4a", "mp3", "aac", "caf", "aif", "aiff", "flac", "ogg", "oga"]
 
     var directory: URL { indexURL.deletingLastPathComponent() }
 
@@ -88,8 +126,9 @@ final class HistoryStore: ObservableObject {
 
     /// Convenience to record a TTS result.
     @discardableResult
-    func addSpeech(text: String, modelID: String, voice: String?, speed: Double?, result: TTSResult) -> HistoryEntry {
-        let entry = HistoryEntry(kind: .tts, text: text, modelID: modelID, voice: voice,
+    func addSpeech(text: String, modelID: String, voice: String?, voiceName: String? = nil, speed: Double?,
+                   result: TTSResult) -> HistoryEntry {
+        let entry = HistoryEntry(kind: .tts, text: text, modelID: modelID, voice: voice, voiceName: voiceName,
                                  audioPath: result.audioURL.path, duration: result.duration, speed: speed)
         add(entry)
         return entry
@@ -151,9 +190,11 @@ final class HistoryStore: ObservableObject {
     // MARK: - Persistence
 
     func load() {
+        indexIsTrusted = false
         guard let data = try? Data(contentsOf: indexURL) else { entries = []; return }
         do {
             entries = try decoder.decode([HistoryEntry].self, from: data).sorted { $0.createdAt > $1.createdAt }
+            indexIsTrusted = true
         } catch {
             // Keep a backup of an unreadable index rather than silently discarding it.
             let backup = indexURL.deletingPathExtension().appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970)).json")
@@ -167,6 +208,7 @@ final class HistoryStore: ObservableObject {
         do {
             let data = try encoder.encode(entries)
             try data.write(to: indexURL, options: .atomic)
+            indexIsTrusted = true
         } catch {
             NSLog("VoiceBox: failed to save history: \(error)")
         }

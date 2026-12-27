@@ -2,12 +2,22 @@ import AVFoundation
 import Combine
 import Foundation
 
+/// Playback position, published apart from `AudioPlayer` (30×/s while playing) so only the views
+/// that show it redraw — not every view that observes the player. Read it in a view body through
+/// `PlaybackPositionReader`.
+@MainActor
+final class PlaybackClock: ObservableObject {
+    @Published fileprivate(set) var currentTime: TimeInterval = 0
+}
+
 /// App-wide audio playback for generated speech and history items.
 @MainActor
 final class AudioPlayer: NSObject, ObservableObject {
     @Published private(set) var currentURL: URL?
     @Published private(set) var isPlaying = false
-    @Published private(set) var currentTime: TimeInterval = 0
+    let clock = PlaybackClock()
+    /// Not published (see `PlaybackClock`).
+    var currentTime: TimeInterval { clock.currentTime }
     @Published private(set) var duration: TimeInterval = 0
     /// Downsampled amplitudes (0...1) of the currently loaded file.
     @Published private(set) var samples: [Float] = []
@@ -17,6 +27,14 @@ final class AudioPlayer: NSObject, ObservableObject {
 
     private var player: AVAudioPlayer?
     private var timer: Timer?
+    private var sampleTask: Task<Void, Never>?
+
+    deinit {
+        sampleTask?.cancel()
+        timer?.invalidate()
+        player?.delegate = nil
+        player?.stop()
+    }
 
     /// Fraction 0...1 of playback progress.
     var progress: Double { duration > 0 ? min(max(currentTime / duration, 0), 1) : 0 }
@@ -42,12 +60,13 @@ final class AudioPlayer: NSObject, ObservableObject {
             player = p
             currentURL = url
             duration = p.duration
-            currentTime = 0
+            clock.currentTime = 0
             samples = []
-            Task { [weak self] in
+            sampleTask = Task { [weak self] in
                 let s = await Self.loadSamples(url: url, count: 160)
-                guard let self, self.isCurrent(url) else { return }
+                guard !Task.isCancelled, let self, self.isCurrent(url) else { return }
                 self.samples = s
+                self.sampleTask = nil
             }
             return true
         } catch {
@@ -89,10 +108,13 @@ final class AudioPlayer: NSObject, ObservableObject {
     }
 
     func stop() {
+        sampleTask?.cancel()
+        sampleTask = nil
+        player?.delegate = nil
         player?.stop()
         player = nil
         isPlaying = false
-        currentTime = 0
+        clock.currentTime = 0
         duration = 0
         currentURL = nil
         samples = []
@@ -129,44 +151,49 @@ final class AudioPlayer: NSObject, ObservableObject {
     }
 
     private func syncTime() {
-        currentTime = player?.currentTime ?? 0
+        clock.currentTime = player?.currentTime ?? 0
     }
 
     // MARK: - Waveform
 
     /// Computes `count` peak amplitudes (normalized 0...1) for an audio file. Runs off the main thread.
     nonisolated static func loadSamples(url: URL, count: Int = 120) async -> [Float] {
-        await Task.detached(priority: .utility) {
+        let worker = Task.detached(priority: .utility) {
             computeSamples(url: url, count: count)
-        }.value
+        }
+        return await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
     }
 
     nonisolated static func computeSamples(url: URL, count: Int) -> [Float] {
         guard count > 0, let file = try? AVAudioFile(forReading: url) else { return [] }
         let format = file.processingFormat
-        let totalFrames = AVAudioFrameCount(file.length)
+        let totalFrames = file.length
         guard totalFrames > 0,
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: totalFrames) else { return [] }
-        do { try file.read(into: buffer) } catch { return [] }
-        guard let channel = buffer.floatChannelData?[0] else { return [] }
-        let frames = Int(buffer.frameLength)
-        let bucket = max(frames / count, 1)
-        var result: [Float] = []
-        result.reserveCapacity(count)
-        var i = 0
-        while i < frames && result.count < count {
-            let end = min(i + bucket, frames)
-            var peak: Float = 0
-            var sumSq: Float = 0
-            for j in i..<end {
-                let v = abs(channel[j])
-                if v > peak { peak = v }
-                sumSq += v * v
+              let buffer = AVAudioPCMBuffer(pcmFormat: format,
+                  frameCapacity: AVAudioFrameCount(min(totalFrames, 32_768))) else { return [] }
+        let buckets = min(count, Int(totalFrames))
+        var peaks = [Float](repeating: 0, count: buckets)
+        var squares = [Double](repeating: 0, count: buckets)
+        var sizes = [Int](repeating: 0, count: buckets)
+        var offset: Int64 = 0
+        while offset < totalFrames {
+            guard !Task.isCancelled else { return [] }
+            do { try file.read(into: buffer) } catch { return [] }
+            guard buffer.frameLength > 0, let channel = buffer.floatChannelData?[0] else { break }
+            for index in 0..<Int(buffer.frameLength) {
+                let bucket = min(Int((offset + Int64(index)) * Int64(buckets) / totalFrames), buckets - 1)
+                let value = abs(channel[index])
+                peaks[bucket] = max(peaks[bucket], value)
+                squares[bucket] += Double(value) * Double(value)
+                sizes[bucket] += 1
             }
-            let rms = sqrt(sumSq / Float(end - i))
-            result.append(0.5 * peak + 0.5 * rms)
-            i = end
+            offset += Int64(buffer.frameLength)
         }
+        let result = peaks.indices.map { 0.5 * peaks[$0] + 0.5 * Float(sqrt(squares[$0] / Double(max(sizes[$0], 1)))) }
         let maxValue = result.max() ?? 0
         guard maxValue > 0 else { return result }
         return result.map { min($0 / maxValue, 1) }
@@ -175,14 +202,18 @@ final class AudioPlayer: NSObject, ObservableObject {
 
 extension AudioPlayer: AVAudioPlayerDelegate {
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self, self.player === player else { return }
             self.isPlaying = false
             self.stopTimer()
-            self.currentTime = self.duration
+            self.clock.currentTime = self.duration
         }
     }
 
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
-        Task { @MainActor in self.stop() }
+        Task { @MainActor [weak self] in
+            guard let self, self.player === player else { return }
+            self.stop()
+        }
     }
 }

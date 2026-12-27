@@ -6,11 +6,11 @@ fastapi>=0.110
 uvicorn>=0.29
 python-multipart>=0.0.9
 
-# Inference
+# Inference (torchaudio isn't needed: audio is resampled to 16 kHz before it reaches transformers)
 torch>=2.3
-torchaudio>=2.3
 # Kept below 5.0: kokoro, Bark, SpeechT5 and VITS are verified against the 4.x line.
 transformers>=4.46,<5
+# accelerate: required by `low_cpu_mem_usage=True`, which lowers peak memory while loading.
 accelerate>=0.30
 sentencepiece>=0.2
 huggingface_hub>=0.25
@@ -26,8 +26,8 @@ pip
 numpy>=1.26
 scipy>=1.11
 soundfile>=0.12
+# librosa: high-quality resampling and pitch-preserving speed changes; also decodes formats
+# libsndfile can't. Keep it (dropping it would degrade audio quality and format support).
 librosa>=0.10
 
-# Tests
-pytest>=8
-httpx>=0.27
+# Test-only packages live in requirements-dev.txt.

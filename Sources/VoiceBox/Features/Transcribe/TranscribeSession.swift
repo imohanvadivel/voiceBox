@@ -3,48 +3,40 @@ import Combine
 import Foundation
 import SwiftUI
 
-/// Common languages offered in the language picker. Empty code means auto-detect.
-struct TranscribeLanguage: Identifiable, Hashable {
-    let code: String
-    let name: String
-    var id: String { code }
+/// Languages for the speech-to-text language picker. An empty code means auto-detect.
+enum TranscribeLanguage {
+    static let autoTitle = "Auto-detect"
 
-    static let auto = TranscribeLanguage(code: "", name: "Auto-detect")
-
-    static let common: [TranscribeLanguage] = [
-        .init(code: "en", name: "English"),
-        .init(code: "es", name: "Spanish"),
-        .init(code: "fr", name: "French"),
-        .init(code: "de", name: "German"),
-        .init(code: "it", name: "Italian"),
-        .init(code: "pt", name: "Portuguese"),
-        .init(code: "nl", name: "Dutch"),
-        .init(code: "sv", name: "Swedish"),
-        .init(code: "pl", name: "Polish"),
-        .init(code: "uk", name: "Ukrainian"),
-        .init(code: "ru", name: "Russian"),
-        .init(code: "tr", name: "Turkish"),
-        .init(code: "ar", name: "Arabic"),
-        .init(code: "hi", name: "Hindi"),
-        .init(code: "zh", name: "Chinese"),
-        .init(code: "ja", name: "Japanese"),
-        .init(code: "ko", name: "Korean"),
-        .init(code: "vi", name: "Vietnamese"),
-        .init(code: "id", name: "Indonesian"),
+    /// Every language multilingual Whisper checkpoints accept (ISO 639-1 where one exists, as Whisper names them).
+    static let whisperCodes: [String] = [
+        "en", "zh", "de", "es", "ru", "ko", "fr", "ja", "pt", "tr", "pl", "ca", "nl", "ar", "sv", "it",
+        "id", "hi", "fi", "vi", "he", "uk", "el", "ms", "cs", "ro", "da", "hu", "ta", "no", "th", "ur",
+        "hr", "bg", "lt", "la", "mi", "ml", "cy", "sk", "te", "fa", "lv", "bn", "sr", "az", "sl", "kn",
+        "et", "mk", "br", "eu", "is", "hy", "ne", "mn", "bs", "kk", "sq", "sw", "gl", "mr", "pa", "si",
+        "km", "sn", "yo", "so", "af", "oc", "ka", "be", "tg", "sd", "gu", "am", "yi", "lo", "uz", "fo",
+        "ht", "ps", "tk", "nn", "mt", "sa", "lb", "my", "bo", "tl", "mg", "as", "tt", "haw", "ln", "ha",
+        "ba", "jw", "su",
     ]
 
+    private static let overrides: [String: String] = [
+        "zh": "Chinese", "jw": "Javanese", "haw": "Hawaiian", "no": "Norwegian", "nn": "Norwegian Nynorsk",
+        "yue": "Cantonese", "multilingual": "Multilingual",
+    ]
+
+    /// "de" → "German"; nil or "" (auto-detect) → nil.
     static func name(for code: String?) -> String? {
         guard let code, !code.isEmpty else { return nil }
-        let base = code.lowercased().split(separator: "-").first.map(String.init) ?? code
-        if let known = common.first(where: { $0.code == base }) { return known.name }
-        return Locale.current.localizedString(forLanguageCode: base) ?? code.uppercased()
+        let lower = code.lowercased()
+        if let name = overrides[lower] { return name }
+        let base = lower.split(separator: "-").first.map(String.init) ?? lower
+        if let name = overrides[base] { return name }
+        return Locale(identifier: "en").localizedString(forLanguageCode: base)?.capitalized ?? code.uppercased()
     }
 }
 
 /// Extra UserDefaults key owned by the Transcribe feature (not part of Core's `SettingsKey`).
 enum TranscribeSettingsKey {
     static let translate = "sttTranslate"
-    static let resultMode = "sttResultMode"
 }
 
 /// Options captured when a transcription starts.
@@ -52,10 +44,35 @@ struct TranscribeOptions: Equatable {
     var language: String      // "" = auto
     var timestamps: Bool
     var translate: Bool
+    /// Non-default model settings, sent as the `params` form field.
+    var params: [String: ParamValue] = [:]
+}
+
+/// A requested run's options together with the model they were resolved for. Settings belong to one
+/// model (Whisper's `num_beams` makes a CTC model answer 422), so if another model is selected by
+/// the time inference starts, the options are resolved again for that model instead.
+struct TranscribeRun {
+    let modelID: String
+    let options: TranscribeOptions
+    /// Resolves the user's current choices for a model id.
+    let resolve: @MainActor (String) -> TranscribeOptions
+
+    @MainActor
+    init(modelID: String, resolve: @escaping @MainActor (String) -> TranscribeOptions) {
+        self.modelID = modelID
+        self.options = resolve(modelID)
+        self.resolve = resolve
+    }
+
+    /// The options to send with `modelID`.
+    @MainActor
+    func options(for modelID: String) -> TranscribeOptions {
+        modelID == self.modelID ? options : resolve(modelID)
+    }
 }
 
 /// State of the Transcribe screen. Lives as a shared instance so the current input and transcript
-/// survive switching sidebar sections.
+/// survive switching between tasks.
 @MainActor
 final class TranscribeSession: ObservableObject {
     static let shared = TranscribeSession()
@@ -79,7 +96,6 @@ final class TranscribeSession: ObservableObject {
         let modelID: String
         let options: TranscribeOptions
         let inputURL: URL
-        var historyEntryID: UUID?
     }
 
     @Published private(set) var input: Input?
@@ -88,6 +104,11 @@ final class TranscribeSession: ObservableObject {
     @Published private(set) var output: Output?
     @Published var errorMessage: String?
     @Published private(set) var transcribeStartedAt: Date?
+    /// The model last seen loaded. If it's unloaded while idle, Transcribe reloads it instead of
+    /// asking the user to pick it again.
+    @Published private(set) var reloadableModelID: String?
+    /// A run waiting for its model to finish loading.
+    @Published private(set) var waitingForModel: TranscribeRun?
 
     /// Menu command waiting to be handled by the view (set even when the view isn't on screen yet,
     /// because menu commands switch to the Transcribe section and post in the same run loop turn).
@@ -97,6 +118,10 @@ final class TranscribeSession: ObservableObject {
     private var task: Task<Void, Never>?
     private var currentRunID: UUID?
     private var prepareTask: Task<Void, Never>?
+    private var prepareRunID: UUID?
+    private var sampleTask: Task<Void, Never>?
+    private var temporaryInputURL: URL?
+    private var inputAccess: ScopedFileAccess?
     private var observers: [NSObjectProtocol] = []
 
     private let createdAt = Date()
@@ -109,11 +134,41 @@ final class TranscribeSession: ObservableObject {
         observers.append(center.addObserver(forName: .voiceBoxOpenAudioFile, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.pendingAction = .openFile }
         })
+        observers.append(center.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.deleteTemporaryInput() }
+        })
+    }
+
+    deinit {
+        task?.cancel()
+        prepareTask?.cancel()
+        sampleTask?.cancel()
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        if let temporaryInputURL { try? FileManager.default.removeItem(at: temporaryInputURL) }
     }
 
     /// Optional: call at app launch so menu commands issued before the Transcribe screen was ever
     /// shown are delivered through `pendingAction` (the view also has a key-event fallback).
-    static func activate() { _ = shared }
+    static func activate() {
+        removeLeftoverTemporaryFiles()
+        _ = shared
+    }
+
+    /// Deletes recordings and converted copies left behind by a previous run that didn't quit cleanly.
+    /// Only safe at launch, before anything records or converts.
+    static func removeLeftoverTemporaryFiles() {
+        let fm = FileManager.default
+        try? fm.removeItem(at: TranscribeAudioConverter.temporaryDirectory)
+        let names = (try? fm.contentsOfDirectory(atPath: fm.temporaryDirectory.path)) ?? []
+        for name in names where name.hasPrefix("voicebox-recording-") && name.hasSuffix(".wav") {
+            try? fm.removeItem(at: fm.temporaryDirectory.appendingPathComponent(name))
+        }
+    }
+
+    private func deleteTemporaryInput() {
+        if let temporaryInputURL { try? FileManager.default.removeItem(at: temporaryInputURL) }
+        temporaryInputURL = nil
+    }
 
     /// Fallback for the first appearance when the session was created by the view itself, after the menu
     /// command's notification had already been posted: infer the command from the triggering key event.
@@ -128,43 +183,108 @@ final class TranscribeSession: ObservableObject {
         }
     }
 
-    var isBusy: Bool { phase != .idle }
+    /// Why Transcribe can't run right now (shown as its tooltip), or nil when it can.
+    func blockReason(app: AppState, isRecording: Bool) -> String? {
+        if isRecording { return "Stop recording first" }
+        switch phase {
+        case .preparing: return "Getting the audio ready…"
+        case .transcribing: return "Transcribing…"
+        case .idle: break
+        }
+        if !app.isBackendReady { return "Waiting for the local LLM service" }
+        let id = app.selectedSTTModelID
+        if waitingForModel != nil || app.isLoadingModel(id) { return "Loading the model…" }
+        if !app.isInstalled(id) || !(app.isLoaded(id) || app.canReloadAfterIdle(id)) { return "Select a model to load first" }
+        if input == nil { return "Record or add an audio file first" }
+        return nil
+    }
+
+    /// Transcribes with the selected model, first reloading it if it was unloaded while idle
+    /// (the model chip shows the loading bar meanwhile).
+    func transcribeOrReload(app: AppState, history: HistoryStore, run: TranscribeRun) {
+        guard input != nil, phase == .idle, waitingForModel == nil else { return }
+        let id = app.selectedSTTModelID
+        if app.isLoaded(id) {
+            transcribe(app: app, history: history, run: run)
+            return
+        }
+        // Only a model the service released while idle reloads on its own; an ejected one doesn't.
+        guard app.isInstalled(id), app.canReloadAfterIdle(id) else {
+            errorMessage = app.installedSTTModels.isEmpty
+                ? "Download a speech-to-text model first: choose Browse other models from the model menu."
+                : "Select a model to load first."
+            return
+        }
+        errorMessage = nil
+        waitingForModel = run
+        app.load(modelID: id)
+        if !app.isLoadingModel(id) && !app.isLoaded(id) { waitingForModel = nil }
+    }
+
+    /// Call when the selected model's loaded/loading state changes: remembers loaded models and starts
+    /// a run that was waiting for its model. A failed load is reported by AppState; the run is dropped.
+    func modelStateChanged(app: AppState, history: HistoryStore) {
+        let id = app.selectedSTTModelID
+        if app.isLoaded(id) { reloadableModelID = id }
+        guard let run = waitingForModel, !app.isLoadingModel(id) else { return }
+        waitingForModel = nil
+        if app.isLoaded(id) { transcribe(app: app, history: history, run: run) }
+    }
+
+    func canTranscribe(app: AppState, isRecording: Bool) -> Bool {
+        blockReason(app: app, isRecording: isRecording) == nil
+    }
 
     // MARK: Input
 
     /// Converts and loads an audio file as the current input.
     func loadFile(_ url: URL, player: AudioPlayer, then onReady: (() -> Void)? = nil) {
         guard url.isFileURL else { return }
+        let access = ScopedFileAccess(url)
         guard TranscribeAudioConverter.isSupported(url) || TranscribeAudioConverter.duration(of: url) != nil else {
             errorMessage = TranscribeAudioConverter.ConversionError.unsupported(url.lastPathComponent).errorDescription
             return
         }
         prepareTask?.cancel()
+        let runID = UUID()
+        prepareRunID = runID
         errorMessage = nil
         phase = .preparing
-        prepareTask = Task {
+        prepareTask = Task { [weak self] in
+            defer {
+                if self?.prepareRunID == runID {
+                    self?.prepareTask = nil
+                    self?.prepareRunID = nil
+                    if self?.phase == .preparing { self?.phase = .idle }
+                }
+            }
             do {
                 let prepared = try await TranscribeAudioConverter.prepare(url)
-                guard !Task.isCancelled else {
+                guard !Task.isCancelled, let self, self.prepareRunID == runID else {
                     if prepared.isTemporary { try? FileManager.default.removeItem(at: prepared.url) }
                     return
                 }
-                setInput(Input(url: prepared.url, displayName: url.lastPathComponent, kind: .file,
+                self.setInput(Input(url: prepared.url, displayName: url.lastPathComponent, kind: .file,
                                duration: prepared.duration, isTemporary: prepared.isTemporary, createdAt: Date()),
                          player: player)
-                phase = .idle
+                self.inputAccess = prepared.isTemporary ? nil : access
+                self.phase = .idle
                 onReady?()
             } catch is CancellationError {
-                phase = .idle
+                // The current run's defer handles state; an older run must not reset a newer one.
             } catch {
-                errorMessage = error.localizedDescription
-                phase = .idle
+                guard !Task.isCancelled, self?.prepareRunID == runID else { return }
+                self?.errorMessage = error.localizedDescription
             }
         }
     }
 
     /// Uses a finished microphone recording (already 16 kHz mono WAV) as the current input.
     func useRecording(_ url: URL, duration: Double, player: AudioPlayer) {
+        prepareTask?.cancel()
+        prepareTask = nil
+        prepareRunID = nil
+        phase = .idle
         let formatter = DateFormatter()
         formatter.dateFormat = "MMM d, h.mm a"
         setInput(Input(url: url, displayName: "Recording \(formatter.string(from: Date()))", kind: .recording,
@@ -176,6 +296,8 @@ final class TranscribeSession: ObservableObject {
     func reset(player: AudioPlayer) {
         cancel()
         prepareTask?.cancel()
+        prepareTask = nil
+        prepareRunID = nil
         phase = .idle
         output = nil
         releaseInput(player: player)
@@ -186,34 +308,43 @@ final class TranscribeSession: ObservableObject {
         output = nil
         releaseInput(player: player)
         input = newInput
+        temporaryInputURL = newInput.isTemporary ? newInput.url : nil
         inputSamples = []
         let url = newInput.url
-        Task {
+        let created = newInput.createdAt
+        sampleTask?.cancel()
+        sampleTask = Task { [weak self] in
             let samples = await AudioPlayer.loadSamples(url: url, count: 160)
-            if self.input?.url == url { self.inputSamples = samples }
+            guard !Task.isCancelled, let self, self.input?.createdAt == created else { return }
+            self.inputSamples = samples
+            self.sampleTask = nil
         }
     }
 
     private func releaseInput(player: AudioPlayer) {
+        sampleTask?.cancel()
+        sampleTask = nil
+        inputAccess = nil
         guard let old = input else { return }
         if player.isCurrent(old.url) { player.stop() }
         if old.isTemporary {
             try? FileManager.default.removeItem(at: old.url)
         }
         input = nil
+        temporaryInputURL = nil
         inputSamples = []
     }
 
     // MARK: Transcription
 
-    func transcribe(app: AppState, history: HistoryStore, options: TranscribeOptions) {
+    func transcribe(app: AppState, history: HistoryStore, run: TranscribeRun) {
         guard let input, phase == .idle else { return }
         guard app.isBackendReady else {
-            errorMessage = "The engine isn't running yet. It will be ready in a moment."
+            errorMessage = "VoiceBox is still getting ready. Try again in a moment."
             return
         }
         guard let model = app.selectedSTTModel, app.isInstalled(model.id) else {
-            errorMessage = "Download a speech-to-text model first."
+            errorMessage = "Select a speech-to-text model first."
             return
         }
         errorMessage = nil
@@ -221,19 +352,20 @@ final class TranscribeSession: ObservableObject {
         transcribeStartedAt = Date()
         let api = app.api
         let modelID = model.id
+        let options = run.options(for: modelID)
         let inputURL = input.url
         let saveToHistory = AppSettings.saveToHistory
 
         let runID = UUID()
         currentRunID = runID
-        task = Task {
+        task = Task { [weak self] in
             defer {
                 // A cancelled run may finish after a newer one started; only the current run resets state.
-                if self.currentRunID == runID {
-                    self.phase = .idle
-                    self.transcribeStartedAt = nil
-                    self.task = nil
-                    self.currentRunID = nil
+                if self?.currentRunID == runID {
+                    self?.phase = .idle
+                    self?.transcribeStartedAt = nil
+                    self?.task = nil
+                    self?.currentRunID = nil
                 }
             }
             do {
@@ -242,26 +374,45 @@ final class TranscribeSession: ObservableObject {
                     modelID: modelID,
                     language: options.language.isEmpty ? nil : options.language,
                     timestamps: options.timestamps,
-                    task: options.translate ? .translate : .transcribe)
+                    task: options.translate ? .translate : .transcribe,
+                    params: options.params.isEmpty ? nil : options.params)
                 try Task.checkCancellation()
-                var newOutput = Output(result: result, modelID: modelID, options: options, inputURL: inputURL)
+                guard let self, self.currentRunID == runID else { return }
                 let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if text.isEmpty {
                     self.errorMessage = "No speech was detected in this audio."
                 } else if saveToHistory {
-                    let entry = history.addTranscription(text: text, modelID: modelID, audioURL: inputURL, result: result)
-                    newOutput.historyEntryID = entry.id
+                    // Text only: copying the audio would pile up files in app support.
+                    _ = history.addTranscription(text: text, modelID: modelID, audioURL: nil, result: result)
                 }
-                self.output = newOutput
+                self.output = Output(result: result, modelID: modelID, options: options, inputURL: inputURL)
             } catch is CancellationError {
                 // User cancelled; keep the previous state.
             } catch {
-                self.errorMessage = error.localizedDescription
+                guard !Task.isCancelled, self?.currentRunID == runID else { return }
+                self?.errorMessage = Self.friendlyMessage(for: error)
             }
         }
     }
 
+    /// Plain-language message for a failed transcription.
+    static func friendlyMessage(for error: Error) -> String {
+        switch error as? APIError {
+        case .backendUnavailable?, .transport?:
+            return "Couldn't reach the local service. Try again in a moment."
+        case .server(let status, let message)?:
+            if status == 409 { return "This model isn't downloaded anymore. Pick another model." }
+            if status == 400 || status == 422, !message.isEmpty { return message }
+            return "Couldn't transcribe this audio. Try again, or pick a different model."
+        case .invalidResponse?, .decoding?:
+            return "Something went wrong reading the transcript. Try again."
+        case nil:
+            return error.localizedDescription
+        }
+    }
+
     func cancel() {
+        waitingForModel = nil
         task?.cancel()
         task = nil
         if currentRunID != nil {
@@ -270,4 +421,15 @@ final class TranscribeSession: ObservableObject {
             transcribeStartedAt = nil
         }
     }
+}
+
+/// Balance imported-file access on success, conversion failure, cancellation and deallocation.
+private final class ScopedFileAccess {
+    private let url: URL
+    private let isScoped: Bool
+    init(_ url: URL) {
+        self.url = url
+        isScoped = url.startAccessingSecurityScopedResource()
+    }
+    deinit { if isScoped { url.stopAccessingSecurityScopedResource() } }
 }

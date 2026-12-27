@@ -1,113 +1,77 @@
 import AppKit
 import SwiftUI
 
-/// Transcript card: header with stats + actions, then either selectable full text or a segment list.
+/// Transcript pane: a slim header (title, stats, Copy, Export) over a hairline, then the text in the
+/// editor font — or, when timestamps were requested, the timestamped segments (click one to replay).
 struct TranscriptResultView: View {
     let output: TranscribeSession.Output
     let fallbackDuration: Double?
     @EnvironmentObject private var player: AudioPlayer
     @EnvironmentObject private var app: AppState
-    @AppStorage(TranscribeSettingsKey.resultMode) private var modeRaw = Mode.text.rawValue
     @State private var copied = false
     @State private var copyResetTask: Task<Void, Never>?
-
-    enum Mode: String, CaseIterable, Identifiable {
-        case text, segments
-        var id: String { rawValue }
-        var title: String { self == .text ? "Text" : "Segments" }
-    }
 
     private var segments: [Segment] {
         (output.result.segments ?? []).filter { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty }
     }
-    private var hasSegments: Bool { !segments.isEmpty }
-    private var mode: Mode { hasSegments ? (Mode(rawValue: modeRaw) ?? .text) : .text }
+    private var hasSegments: Bool { output.options.timestamps && !segments.isEmpty }
     private var text: String { output.result.text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-                .padding(.horizontal, Theme.Spacing.lg)
-                .padding(.vertical, Theme.Spacing.md)
-            Divider()
+                .padding(.horizontal, Theme.Spacing.md)
+                .frame(height: 30)
+            Hairline()
             Group {
-                switch mode {
-                case .text: textBody
-                case .segments: segmentList
-                }
+                if hasSegments { segmentList } else { textBody }
             }
-            .frame(maxWidth: .infinity, minHeight: 160, alignment: .topLeading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .background(
-            RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous).fill(.background.secondary)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous).strokeBorder(Theme.Colors.subtleStroke)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous))
+        .background(Theme.Surface.canvas)
     }
 
     // MARK: Header
 
     private var header: some View {
-        HStack(spacing: Theme.Spacing.md) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(output.options.translate ? "Translation" : "Transcript")
-                    .font(Theme.Typography.headline)
-                HStack(spacing: Theme.Spacing.xs) {
-                    ForEach(stats, id: \.self) { stat in
-                        Text(stat)
-                        if stat != stats.last { Text("·") }
-                    }
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        HStack(spacing: Theme.Spacing.sm) {
+            Text(output.options.translate ? "Translation" : "Transcript")
+                .font(Theme.Dense.uiMedium)
+                .foregroundStyle(Theme.Surface.textPrimary)
+            Text(stats.joined(separator: " · "))
+                .font(Theme.Dense.digits)
+                .foregroundStyle(Theme.Surface.textSecondary)
                 .lineLimit(1)
-            }
+                .truncationMode(.tail)
             Spacer(minLength: Theme.Spacing.sm)
-
-            if hasSegments {
-                Picker("View", selection: $modeRaw) {
-                    ForEach(Mode.allCases) { Text($0.title).tag($0.rawValue) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-                .help("Show the full text or timestamped segments")
-            }
 
             Button(action: copy) {
                 Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
                     .contentTransition(.symbolEffect(.replace))
             }
-            .buttonStyle(.secondary)
+            .buttonStyle(.compact)
             .keyboardShortcut("c", modifiers: [.command, .shift])
-            .help("Copy transcript (⇧⌘C)")
+            .help("Copy the transcript (⇧⌘C)")
 
             Menu {
-                Button("Plain Text (.txt)…") { export(.text) }
-                Button("Subtitles (.srt)…") { export(.srt) }
+                ForEach(TranscriptExport.Format.allCases.filter { hasSegments || !$0.needsTimestamps }) { format in
+                    Button("\(format.title)…") { export(format) }
+                }
                 if hasSegments {
                     Divider()
                     Button("Copy with Timestamps") {
                         setPasteboard(TranscriptExport.plainText(output.result, timestamps: true))
                         flashCopied()
                     }
-                    Button("Copy as SRT") {
-                        setPasteboard(TranscriptExport.srt(output.result, fallbackDuration: fallbackDuration))
-                        flashCopied()
-                    }
-                }
-                if output.historyEntryID != nil {
-                    Divider()
-                    Button("Show in History") { app.selectedSection = .history }
                 }
             } label: {
                 Label("Export", systemImage: "square.and.arrow.up")
             }
             .menuStyle(.borderlessButton)
+            .controlSize(.small)
+            .font(Theme.Dense.ui)
             .fixedSize()
-            .help("Export as text or subtitles")
+            .help(hasSegments ? "Save as text or subtitles" : "Save as a text file. Turn on Timestamps for subtitles.")
         }
     }
 
@@ -120,7 +84,6 @@ struct TranscriptResultView: View {
         }
         if let d = output.result.durationSeconds ?? fallbackDuration { out.append(Format.duration(d)) }
         if let g = output.result.generationSeconds { out.append("in \(Format.seconds(g))") }
-        out.append(app.model(id: output.modelID)?.name ?? output.modelID)
         return out
     }
 
@@ -129,29 +92,38 @@ struct TranscriptResultView: View {
     private var textBody: some View {
         ScrollView {
             Text(text)
-                .font(Theme.Typography.editor)
-                .lineSpacing(4)
+                .font(Theme.Dense.editor)
+                .lineSpacing(SpeechTextEditor.lineSpacing)
+                .foregroundStyle(Theme.Surface.textPrimary)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(Theme.Spacing.lg)
+                .padding(.horizontal, SpeechTextEditor.insets.width)
+                .padding(.vertical, SpeechTextEditor.insets.height)
         }
-        .frame(minHeight: 160, maxHeight: 420)
     }
 
+    /// Redraws with the playback position (to highlight the segment being played); the rest of the
+    /// pane doesn't.
     private var segmentList: some View {
+        PlaybackPositionReader(clock: player.clock) { time in
+            segmentScroller(activeIndex: activeIndex(at: time))
+        }
+    }
+
+    private func segmentScroller(activeIndex: Int?) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(segments.enumerated()), id: \.offset) { index, segment in
                         SegmentRow(segment: segment,
-                                   isActive: isActive(segment, index: index),
+                                   isActive: activeIndex == index,
                                    onPlay: { play(from: segment) })
                             .id(index)
                     }
                 }
-                .padding(Theme.Spacing.sm)
+                .padding(.horizontal, Theme.Spacing.sm)
+                .padding(.vertical, Theme.Spacing.sm)
             }
-            .frame(minHeight: 160, maxHeight: 420)
             .onChange(of: activeIndex) { _, newValue in
                 guard let newValue, player.isPlaying else { return }
                 withAnimation(Theme.Animation.standard) { proxy.scrollTo(newValue, anchor: .center) }
@@ -161,14 +133,9 @@ struct TranscriptResultView: View {
 
     private var isPlayingOutput: Bool { player.isCurrent(output.inputURL) }
 
-    private var activeIndex: Int? {
-        guard isPlayingOutput, player.isPlaying || player.currentTime > 0 else { return nil }
-        let t = player.currentTime
-        return segments.firstIndex { t >= $0.start && t < $0.end }
-    }
-
-    private func isActive(_ segment: Segment, index: Int) -> Bool {
-        activeIndex == index
+    private func activeIndex(at time: TimeInterval) -> Int? {
+        guard isPlayingOutput, player.isPlaying || time > 0 else { return nil }
+        return segments.firstIndex { time >= $0.start && time < $0.end }
     }
 
     // MARK: Actions
@@ -207,7 +174,7 @@ struct TranscriptResultView: View {
             try TranscriptExport.save(output.result, format: format, suggestedName: base,
                                       fallbackDuration: fallbackDuration)
         } catch {
-            app.report(error, context: "Export failed")
+            app.report(error, context: "Couldn't save the transcript")
         }
     }
 }
@@ -228,24 +195,26 @@ private struct SegmentRow: View {
                         .opacity(hovering || isActive ? 1 : 0)
                         .frame(width: 12)
                     Text(TranscriptExport.clock(segment.start))
-                        .font(.caption.monospacedDigit().weight(.medium))
+                        .font(Theme.Dense.digits)
                 }
-                .foregroundStyle(isActive ? Theme.Colors.stt : Color.secondary)
-                .frame(width: 64, alignment: .leading)
+                .foregroundStyle(isActive ? Color.accentColor : Theme.Surface.textSecondary)
+                .frame(width: 60, alignment: .leading)
             }
             .buttonStyle(.plain)
             .help("Play from \(TranscriptExport.clock(segment.start))")
 
             Text(segment.text.trimmingCharacters(in: .whitespacesAndNewlines))
-                .font(.system(size: 14))
+                .font(Theme.Dense.editor)
+                .foregroundStyle(Theme.Surface.textPrimary)
+                .lineSpacing(3)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, Theme.Spacing.sm)
-        .padding(.vertical, 6)
+        .padding(.vertical, 4)
         .background(
-            RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
-                .fill(isActive ? Theme.Colors.stt.opacity(0.12) : (hovering ? Theme.Colors.subtleFill : .clear))
+            RoundedRectangle(cornerRadius: Theme.Radius.xs, style: .continuous)
+                .fill(isActive ? Color.accentColor.opacity(0.12) : (hovering ? Theme.Surface.selection.opacity(0.5) : .clear))
         )
         .contentShape(Rectangle())
         .onHover { hovering = $0 }

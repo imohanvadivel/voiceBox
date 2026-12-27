@@ -163,8 +163,12 @@ class TTSEngine(Engine):
         voice: str | None = None,
         speed: float = 1.0,
         language: str | None = None,
+        params: dict[str, Any] | None = None,
     ) -> tuple[np.ndarray, int]:
-        """Return (mono float32 audio in [-1, 1], sample_rate)."""
+        """Return (mono float32 audio in [-1, 1], sample_rate).
+
+        `params` holds validated engine settings from the capability schema (speed excluded).
+        """
 
     def voices(self) -> list[VoiceInfo]:
         return []
@@ -184,10 +188,15 @@ class STTEngine(Engine):
         audio: np.ndarray,
         sample_rate: int,
         language: str | None = None,
-        timestamps: bool = False,
+        timestamps: bool | str = False,
         task: str = "transcribe",
+        params: dict[str, Any] | None = None,
     ) -> Transcription:
-        """Return {"text", "language", "segments": [{"start","end","text"}]}."""
+        """Return {"text", "language", "segments": [{"start","end","text"}]}.
+
+        `timestamps` is a bool or 'none' | 'segment' | 'word'; `params` holds validated
+        engine settings from the capability schema (`params["timestamps"]` wins).
+        """
 
 
 def resample(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:

@@ -12,6 +12,7 @@ from typing import Any
 
 import numpy as np
 
+from .. import params as P
 from .base import STTEngine, Transcription, dtype_kwargs, resample
 
 log = logging.getLogger("voicebox.engines.stt")
@@ -30,6 +31,18 @@ _LANG_NAME_TO_CODE: dict[str, str] = {
     "latin": "la", "welsh": "cy", "slovak": "sk", "persian": "fa", "latvian": "lv",
     "bengali": "bn", "serbian": "sr", "slovenian": "sl", "estonian": "et",
 }
+
+
+# Whisper's decoder holds 448 positions; like openai-whisper, keep at most the last 223 prompt tokens.
+_MAX_PROMPT_TOKENS = 223
+
+
+def timestamp_mode(timestamps: Any) -> str:
+    """Normalise the engine's `timestamps` argument: bool (legacy) or 'none' | 'segment' | 'word'."""
+    if isinstance(timestamps, str):
+        mode = timestamps.strip().lower()
+        return mode if mode in ("none", "segment", "word") else ("segment" if mode in ("true", "1") else "none")
+    return "segment" if timestamps else "none"
 
 
 def _clean_segments(chunks: list[dict[str, Any]] | None, duration: float) -> list[dict[str, Any]]:
@@ -99,14 +112,25 @@ class WhisperEngine(_ASRPipelineEngine):
             lang_ids = self.model.detect_language(feats)
         return self._id_to_lang.get(int(lang_ids.reshape(-1)[0]))
 
+    def _prompt_ids(self, prompt: str):
+        ids = self.processor.get_prompt_ids(prompt, return_tensors="pt")
+        if ids.shape[-1] > _MAX_PROMPT_TOKENS + 1:  # keep <|startofprev|> plus the most recent tokens
+            import torch
+
+            ids = torch.cat([ids[:1], ids[-_MAX_PROMPT_TOKENS:]])
+        return ids.to(self.device)
+
     def transcribe(
         self,
         audio: np.ndarray,
         sample_rate: int,
         language: str | None = None,
-        timestamps: bool = False,
+        timestamps: bool | str = False,
         task: str = "transcribe",
+        params: dict[str, Any] | None = None,
     ) -> Transcription:
+        params = params or {}
+        mode = timestamp_mode(params.get("timestamps", timestamps))
         audio = self._audio16k(audio, sample_rate)
         duration = audio.size / TARGET_SR
         if audio.size == 0:
@@ -117,6 +141,14 @@ class WhisperEngine(_ASRPipelineEngine):
         def run() -> Transcription:
             detected = lang
             gen: dict[str, Any] = {}
+            # Forward an explicit 1 too: some checkpoints' generation config defaults to beam search.
+            if "num_beams" in params:
+                gen["num_beams"] = int(params["num_beams"])
+            if params.get("temperature"):
+                # WhisperGenerationMixin samples when temperature > 0 (and then uses num_beams=1).
+                gen["temperature"] = float(params["temperature"])
+            if params.get("initial_prompt"):
+                gen["prompt_ids"] = self._prompt_ids(params["initial_prompt"])
             if self._multilingual:
                 if detected is None:
                     try:
@@ -130,16 +162,22 @@ class WhisperEngine(_ASRPipelineEngine):
                 gen["task"] = task
             elif lang and lang != "en":
                 log.info("%s is English-only; ignoring language=%s", self.model_id, lang)
-            out = self.pipe(
-                {"raw": audio, "sampling_rate": TARGET_SR},
-                chunk_length_s=self.chunk_length_s if duration > self.chunk_length_s else None,
-                batch_size=4,
-                return_timestamps=True if timestamps else False,
-                generate_kwargs=gen,
-            )
+            def call(ts: str) -> dict[str, Any]:
+                return self.pipe(
+                    {"raw": audio, "sampling_rate": TARGET_SR},
+                    chunk_length_s=self.chunk_length_s if duration > self.chunk_length_s else None,
+                    batch_size=4,
+                    return_timestamps={"none": False, "segment": True, "word": "word"}[ts],
+                    generate_kwargs=dict(gen),
+                )
+
+            ts = mode
+            if ts == "word" and not getattr(self.model.generation_config, "alignment_heads", None):
+                ts = "segment"  # word timings need cross-attention alignment heads
+            out = call(ts)
             text = (out.get("text") or "").strip()
-            segments = _clean_segments(out.get("chunks"), duration) if timestamps else []
-            if timestamps and not segments and text:
+            segments = _clean_segments(out.get("chunks"), duration) if ts != "none" else []
+            if ts != "none" and not segments and text:
                 segments = [{"start": 0.0, "end": round(duration, 3), "text": text}]
             return {
                 "text": text,
@@ -161,7 +199,10 @@ class PipelineASREngine(_ASRPipelineEngine):
             "automatic-speech-recognition", model=self.model_id, device=self.device, **dtype_kwargs()
         )
 
-    def transcribe(self, audio, sample_rate, language=None, timestamps=False, task="transcribe"):
+    def transcribe(self, audio, sample_rate, language=None, timestamps=False, task="transcribe", params=None):
+        params = params or {}
+        mode = timestamp_mode(params.get("timestamps", timestamps))
+        timestamps = mode != "none"
         audio = self._audio16k(audio, sample_rate)
         duration = audio.size / TARGET_SR
         if audio.size == 0:
@@ -182,7 +223,8 @@ class PipelineASREngine(_ASRPipelineEngine):
             text = (out.get("text") or "").strip()
             segments = _clean_segments(out.get("chunks"), duration) if timestamps else []
             if timestamps and segments:
-                segments = _merge_words(segments)
+                if mode == "segment":
+                    segments = _merge_words(segments)
             elif timestamps and text:
                 segments = [{"start": 0.0, "end": round(duration, 3), "text": text}]
             return {"text": text, "language": language, "segments": segments}
@@ -200,3 +242,60 @@ def _merge_words(words: list[dict[str, Any]], max_gap: float = 0.6, max_len: flo
         else:
             segments.append(dict(w))
     return segments
+
+
+# =============================================================================== capabilities
+#
+# Verified against transformers 4.57:
+# - AutomaticSpeechRecognitionPipeline accepts return_timestamps True (segments) or "word" for
+#   Whisper ("word" uses cross-attention DTW and needs generation_config.alignment_heads) and
+#   "char"/"word" for CTC models; other seq2seq models raise for any timestamps.
+# - WhisperGenerationMixin.generate takes num_beams, temperature (do_sample = temperature > 0,
+#   which also forces num_beams = 1) and prompt_ids from WhisperProcessor.get_prompt_ids.
+
+_CTC_TYPES = {
+    "wav2vec2", "wav2vec2-bert", "wav2vec2-conformer", "hubert", "wavlm", "data2vec-audio", "sew", "sew-d",
+    "unispeech", "unispeech-sat", "mctct", "parakeet_ctc",
+}
+_SEQ2SEQ_TYPES = {"speech_to_text", "speech-encoder-decoder", "moonshine"}
+
+_TIMESTAMP_HELP = "Show when each part was said. Words gives one entry per word."
+
+
+def _timestamps_param(word: bool) -> P.Param:
+    options = [("none", "Off"), ("segment", "Segments")] + ([("word", "Words")] if word else [])
+    return P.enum("timestamps", "Timestamps", options, "none", group="basic",
+                  help=_TIMESTAMP_HELP if word else "Show when each part was said.")
+
+
+def whisper_capabilities(model: dict[str, Any], voice: str | None = None, language: str | None = None) -> dict[str, Any]:
+    model_id = model.get("id") or ""
+    gen = P.snapshot_json(model_id, "generation_config.json")
+    # Every curated Whisper ships alignment heads; for a repo that isn't downloaded yet we can't
+    # tell, so offer word timings (the engine falls back to segments when they're missing).
+    word = gen is None or bool(gen.get("alignment_heads"))
+    beams = int((gen or {}).get("num_beams") or 1)
+    parameters = [
+        _timestamps_param(word),
+        P.number("num_beams", "Beam size", kind="int", min=1, max=5, step=1, default=max(1, min(beams, 5)),
+                 help="Compare several candidate transcripts and keep the best. Slower; can help with "
+                      "unclear audio. Ignored when Temperature is above 0."),
+        P.string("initial_prompt", "Vocabulary hint", max_length=400,
+                 help="Names, jargon or spellings to expect, e.g. “VoiceBox, Kokoro, MPS”. "
+                      "Whisper reads it as text that came just before the recording."),
+        P.number("temperature", "Temperature", min=0.0, max=1.0, step=0.1, default=0.0,
+                 help="0 picks the most likely words (recommended). Higher values sample, which adds "
+                      "randomness and turns beam search off."),
+    ]
+    return {"parameters": parameters, "samples": []}
+
+
+def asr_capabilities(model: dict[str, Any], voice: str | None = None, language: str | None = None) -> dict[str, Any]:
+    cfg = P.snapshot_json(model.get("id") or "", "config.json") or {}
+    mtype = str(cfg.get("model_type") or "").lower()
+    if mtype in _SEQ2SEQ_TYPES:
+        parameters: list[P.Param] = []
+    else:
+        # CTC models (and models we can't inspect yet) give word timings; Segments groups them.
+        parameters = [_timestamps_param(True)]
+    return {"parameters": parameters, "samples": []}

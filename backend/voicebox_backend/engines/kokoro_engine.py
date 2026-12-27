@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 
+from .. import params as P
 from .base import TTSEngine, VoiceInfo, apply_speed, to_mono_float32
 
 log = logging.getLogger("voicebox.engines.kokoro")
@@ -107,6 +108,17 @@ def list_voices(model: dict[str, Any] | None = None) -> tuple[list[VoiceInfo], s
     return voices, default
 
 
+def lang_code_for(voice: str, language: str | None) -> str:
+    """KPipeline language code: an explicit `language` wins, else the voice's prefix."""
+    if language:
+        key = language.strip().lower()
+        code = key if key in LANGUAGES else _LANGUAGE_ALIASES.get(key)
+        if code:
+            return code
+    first = (voice or "").split(",")[0].strip()
+    return first[0] if first and first[0] in LANGUAGES else "a"
+
+
 class KokoroEngine(TTSEngine):
     sample_rate = SAMPLE_RATE
 
@@ -180,13 +192,7 @@ class KokoroEngine(TTSEngine):
 
     @staticmethod
     def _lang_for(voice: str, language: str | None) -> str:
-        if language:
-            key = language.strip().lower()
-            code = key if key in LANGUAGES else _LANGUAGE_ALIASES.get(key)
-            if code:
-                return code
-        first = voice.split(",")[0].strip()
-        return first[0] if first and first[0] in LANGUAGES else "a"
+        return lang_code_for(voice, language)
 
     # ------------------------------------------------------------------ synthesis
 
@@ -196,7 +202,10 @@ class KokoroEngine(TTSEngine):
         voice: str | None = None,
         speed: float = 1.0,
         language: str | None = None,
+        params: dict[str, Any] | None = None,
     ) -> tuple[np.ndarray, int]:
+        # Kokoro's only setting is speed (KPipeline.__call__ takes text, voice, speed,
+        # split_pattern, model), which arrives as `speed`; `params` has nothing else for it.
         text = (text or "").strip()
         if not text:
             return np.zeros(0, dtype=np.float32), SAMPLE_RATE
@@ -222,3 +231,85 @@ class KokoroEngine(TTSEngine):
 
         audio = self._run_with_fallback(run)
         return apply_speed(audio, extra), SAMPLE_RATE
+
+
+# =============================================================================== capabilities
+#
+# Verified against kokoro 0.9.4 / misaki 0.9.4:
+# - KPipeline.__call__(text, voice, speed, split_pattern, model): speed is the only synthesis knob.
+#   KModel.forward_with_tokens divides predicted durations by `speed`. (The vocoder's tiny
+#   phase noise is not a useful setting, so there is no seed.)
+# - English voices ('a', 'b') go through misaki.en.G2P, whose preprocess() parses
+#   LINK_REGEX `[text](feature)`: `/phonemes/` replaces the pronunciation, an integer or ±0.5
+#   sets stress (apply_stress: +2 adds primary stress, +1 adds secondary or promotes
+#   secondary to primary, -1 demotes primary to secondary, -2 removes all stress).
+# - PUNCTS = ';:,.!?—…"“”' are kept as phonemes, which shapes pauses and intonation.
+# - Other languages use EspeakG2P (e, f, h, i, p), JAG2P (j, needs pyopenjtalk) or ZHG2P
+#   (z, needs jieba/cn2an/pypinyin): none of them parse the link markup.
+# - The server joins single line breaks with spaces (server.chunk_text), so new lines are
+#   not pauses by themselves.
+
+_PHONEMES_US = "kˈOkəɹO"
+_PHONEMES_GB = "kˈQkəɹQ"
+
+# Starter text plus one phrasing sample for each non-English Kokoro language.
+_NATIVE_SAMPLES: dict[str, tuple[str, str]] = {
+    "e": ("¡Hola! Bienvenido a VoiceBox. Escribe cualquier texto y escúchalo con una voz natural. "
+          "¿Probamos otra voz?",
+          "¿Vienes con nosotros? ¡Qué buena noticia! Bueno, nos vemos mañana a las ocho."),
+    "f": ("Bonjour ! Bienvenue dans VoiceBox. Écrivez un texte et écoutez-le avec une voix naturelle. "
+          "On essaie une autre voix ?",
+          "Tu viens avec nous ? Quelle bonne nouvelle ! Bon, on se voit demain à huit heures."),
+    "h": ("नमस्ते! आपका स्वागत है। कोई भी पाठ लिखिए और उसे एक स्वाभाविक आवाज़ में सुनिए।",
+          "क्या आप हमारे साथ चलेंगे? यह तो बहुत अच्छी खबर है! ठीक है, कल सुबह आठ बजे मिलते हैं।"),
+    "i": ("Ciao! Benvenuto in VoiceBox. Scrivi un testo e ascoltalo con una voce naturale. "
+          "Proviamo un'altra voce?",
+          "Vieni con noi? Che bella notizia! Allora, ci vediamo domani alle otto."),
+    "j": ("こんにちは！好きな文章を入力すると、自然な声で読み上げます。ほかの声も試してみてください。",
+          "一緒に来ますか？それは素晴らしい知らせですね！では、また明日八時に会いましょう。"),
+    "p": ("Olá! Bem-vindo ao VoiceBox. Digite qualquer texto e ouça com uma voz natural. "
+          "Vamos testar outra voz?",
+          "Você vem com a gente? Que notícia boa! Então, a gente se vê amanhã às oito."),
+    "z": ("你好！输入任意文字，就能听到自然的朗读。要不要换个声音试试？",
+          "你要和我们一起去吗？真是个好消息！那我们明天早上八点见。"),
+}
+
+
+def _english_samples(british: bool) -> list[dict[str, str]]:
+    kokoro = _PHONEMES_GB if british else _PHONEMES_US
+    siobhan = "ʃɪvˈɔːn" if british else "ʃəvˈɔn"
+    return [
+        P.sample("welcome", "Welcome", "hand.wave",
+                 "Hello! Welcome to VoiceBox. Ready to try a little expression?\n\n"
+                 "Wait... did you hear that? A question, an exclamation! Punctuation changes the delivery.\n\n"
+                 f"This is [Kokoro](/{kokoro}/). I can stress [the](+2) next word, or [soften](-2) this one.\n\n"
+                 "Try another voice, then change the speed and listen again."),
+        P.sample("pronunciation", "Pronunciation", "character.phonetic",
+                 f"Meet [Siobhan](/{siobhan}/) and [Nguyen](/wˈɪn/), the hosts of [Kokoro](/{kokoro}/) Radio."),
+        P.sample("emphasis", "Emphasis", "textformat.size.larger",
+                 "I didn't say [she](+2) took it. I said she took [it](+2)."),
+        P.sample("soften", "Soften", "textformat.size.smaller",
+                 "Well, it was [kind](-1) of a [long](-2) day, honestly."),
+        P.sample("pauses", "Pauses", "ellipsis",
+                 "Wait... listen. Do you hear that? It's getting closer — closer — and then, silence."),
+        P.sample("intonation", "Intonation", "exclamationmark.bubble",
+                 "We did it! We actually did it! Can you believe it?"),
+        P.sample("numbers", "Numbers & dates", "number",
+                 "Tickets are $12.50 each, and doors open at 7 PM on March 3rd, 2026."),
+    ]
+
+
+def capabilities(model: dict[str, Any], voice: str | None = None, language: str | None = None) -> dict[str, Any]:
+    """Settings and samples for a Kokoro voice (no weights, no torch)."""
+    voice = (voice or "").strip() or list_voices(model)[1]
+    code = lang_code_for(voice, language)
+    parameters = [P.speed(help="Speaking rate. Kokoro changes the timing natively, so the pitch stays natural.")]
+    if code in ("a", "b"):
+        samples = _english_samples(code == "b")
+    else:
+        welcome, phrasing = _NATIVE_SAMPLES[code]
+        samples = [
+            P.sample("welcome", "Welcome", "hand.wave", welcome),
+            P.sample("intonation", "Intonation", "exclamationmark.bubble", phrasing),
+        ]
+    return {"parameters": parameters, "samples": samples}

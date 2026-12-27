@@ -1,18 +1,16 @@
 import AppKit
 import SwiftUI
 
-/// First-run experience: installs the local Python engine, then (optionally) queues the
-/// recommended models so the app is ready to speak as soon as the downloads finish.
+/// First-run experience: installs the local LLM service. The starter-models screen
+/// (`StarterModelsView`) follows once the service is running.
 struct SetupView: View {
-    @EnvironmentObject private var app: AppState
     @EnvironmentObject private var backend: BackendManager
 
-    @AppStorage("setup.downloadRecommended") private var downloadRecommended = true
     @State private var showConsole = false
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: Theme.Spacing.xl) {
+        OnboardingLayout {
+            VStack(spacing: Theme.Spacing.xxl) {
                 hero
                 switch stage {
                 case .welcome: welcomeContent
@@ -20,18 +18,23 @@ struct SetupView: View {
                 case .failed(let message): failedContent(message)
                 }
             }
-            .frame(maxWidth: 520)
-            .padding(.horizontal, Theme.Spacing.screen)
-            .padding(.vertical, Theme.Spacing.xxl)
-            .frame(maxWidth: .infinity)
             .animation(Theme.Animation.standard, value: stage)
+        } below: {
+            // Outside the centered block, so opening it doesn't move anything above.
+            if showConsole && stage != .welcome {
+                SetupConsole(lines: backend.setupLog)
+                    .overlay(alignment: .topTrailing) { copyLogButton.padding(Theme.Spacing.xs) }
+                    .transition(.opacity)
+            }
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .navigationTitle("Welcome")
+        .font(Theme.Dense.ui)
+        .controlSize(.small)
         .onChange(of: stage) { _, newStage in
-            if case .failed = newStage { withAnimation(Theme.Animation.standard) { showConsole = true } }
+            if case .failed = newStage { withAnimation(Self.consoleAnimation) { showConsole = true } }
         }
     }
+
+    private static let consoleAnimation = SwiftUI.Animation.easeOut(duration: 0.18)
 
     // MARK: - Stage
 
@@ -52,28 +55,24 @@ struct SetupView: View {
 
     private var hero: some View {
         VStack(spacing: Theme.Spacing.md) {
-            ZStack {
-                Circle()
-                    .fill(LinearGradient(colors: [Color.accentColor.opacity(0.25), Theme.Colors.stt.opacity(0.18)],
-                                         startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .frame(width: 96, height: 96)
-                Image(systemName: heroSymbol)
-                    .font(.system(size: 42, weight: .medium))
-                    .foregroundStyle(LinearGradient(colors: [Color.accentColor, Theme.Colors.stt],
-                                                    startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .symbolEffect(.variableColor.iterative, isActive: stage == .installing)
-                    .contentTransition(.symbolEffect(.replace))
+            Image(systemName: heroSymbol)
+                .font(.system(size: 26, weight: .regular))
+                .foregroundStyle(Color.accentColor)
+                .symbolEffect(.variableColor.iterative, isActive: stage == .installing)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(height: 34)
+                .accessibilityHidden(true)
+            // Title and description read as one unit.
+            VStack(spacing: Theme.Spacing.xs) {
+                Text(heroTitle)
+                    .font(.system(size: 17, weight: .semibold))
+                    .multilineTextAlignment(.center)
+                Text(heroMessage)
+                    .font(Theme.Dense.ui)
+                    .foregroundStyle(Theme.Surface.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .accessibilityHidden(true)
-
-            Text(heroTitle)
-                .font(Theme.Typography.largeTitle)
-                .multilineTextAlignment(.center)
-            Text(heroMessage)
-                .font(.body)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -96,15 +95,13 @@ struct SetupView: View {
     private var heroMessage: String {
         switch stage {
         case .welcome:
-            return "VoiceBox turns text into natural speech and transcribes audio entirely on your Mac. "
-                + "To do that, it installs a private Python engine with PyTorch and Hugging Face Transformers. "
-                + "This is a one-time download of a few gigabytes, and nothing you type or record ever leaves your computer."
+            return "Natural speech and transcription, running privately on your Mac."
         case .installing:
-            return "This usually takes a few minutes, depending on your connection. You can keep using your Mac in the meantime."
+            return "This takes a few minutes. You can keep using your Mac in the meantime."
         case .failed:
             return isCancelled
                 ? "No problem. You can pick up where you left off at any time."
-                : "Something went wrong while installing the engine. Check your internet connection and try again. Already downloaded packages are reused."
+                : "Something went wrong while installing the service. Check your internet connection and try again. Already downloaded packages are reused."
         }
     }
 
@@ -116,70 +113,42 @@ struct SetupView: View {
     // MARK: - Welcome
 
     private var welcomeContent: some View {
-        VStack(spacing: Theme.Spacing.lg) {
-            Card {
-                VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+        VStack(spacing: Theme.Spacing.xxl) {
+            DensePanel(padding: Theme.Spacing.lg) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                     FactRow(symbol: "lock.shield", title: "Private by design",
                             detail: "Models run locally. No accounts, no cloud.")
-                    FactRow(symbol: "arrow.down.circle", title: "About 3 GB to download",
-                            detail: "Python 3.12 and ML libraries, installed in VoiceBox's own folder.")
                     FactRow(symbol: "bolt", title: "Fast on Apple silicon",
                             detail: "Uses the Mac's GPU through Metal when available.")
                 }
             }
 
-            recommendedToggle
-
-            VStack(spacing: Theme.Spacing.sm) {
-                PrimaryButton("Set Up VoiceBox", systemImage: "arrow.down.circle.fill", action: startSetup)
-                    .controlSize(.large)
-                    .keyboardShortcut(.defaultAction)
-                    .help("Install the local engine (needs an internet connection)")
-                Text("You can remove everything later from Settings.")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.top, Theme.Spacing.xs)
+            Button("Set Up VoiceBox", action: startSetup)
+                .buttonStyle(.compactProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
+                .help("Install the local LLM service (needs an internet connection)")
         }
-    }
-
-    private var recommendedToggle: some View {
-        Toggle(isOn: $downloadRecommended) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Also download the recommended models")
-                    .font(.body.weight(.medium))
-                Text(recommendedSummary)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .toggleStyle(.checkbox)
-        .padding(.horizontal, Theme.Spacing.xs)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var recommendedSummary: String {
-        Self.recommendedModels.map { "\($0.name) for \($0.purpose) (\($0.size))" }.joined(separator: " and ")
     }
 
     // MARK: - Installing
 
     private var installingContent: some View {
-        VStack(spacing: Theme.Spacing.lg) {
-            Card {
-                VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+        VStack(spacing: Theme.Spacing.xl) {
+            DensePanel(padding: Theme.Spacing.lg) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                     ProgressView(value: progressFraction)
                         .progressViewStyle(.linear)
                         .animation(Theme.Animation.standard, value: progressFraction)
-                    VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.sm + 2) {
                         ForEach(SetupPhase.allCases) { phase in
                             PhaseRow(phase: phase, state: state(of: phase))
                         }
                     }
                     if let line = currentLine {
                         Text(line)
-                            .font(Theme.Typography.mono)
-                            .foregroundStyle(.secondary)
+                            .font(Theme.Dense.mono)
+                            .foregroundStyle(Theme.Surface.textSecondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -188,12 +157,14 @@ struct SetupView: View {
                 }
             }
 
-            consoleSection
-
-            if backend.isSettingUp {
-                Button("Cancel Setup", role: .cancel) { backend.cancelSetup() }
-                    .buttonStyle(.secondary)
-                    .help("Stop the installation. You can resume later.")
+            HStack {
+                detailsToggle
+                Spacer()
+                if backend.isSettingUp {
+                    Button("Cancel Setup", role: .cancel) { backend.cancelSetup() }
+                        .buttonStyle(.compact)
+                        .help("Stop the installation. You can resume later.")
+                }
             }
         }
     }
@@ -201,64 +172,56 @@ struct SetupView: View {
     // MARK: - Failed
 
     private func failedContent(_ message: String) -> some View {
-        VStack(spacing: Theme.Spacing.lg) {
+        VStack(spacing: Theme.Spacing.xl) {
             InlineBanner(kind: isCancelled ? .info : .error, message: message)
 
-            if !isCancelled { recommendedToggle }
-
             HStack(spacing: Theme.Spacing.sm) {
-                PrimaryButton(isCancelled ? "Resume Setup" : "Try Again", systemImage: "arrow.clockwise", action: startSetup)
+                Button(isCancelled ? "Resume Setup" : "Try Again", action: startSetup)
+                    .buttonStyle(.compactProminent)
                     .keyboardShortcut(.defaultAction)
                 Button("Open Log") { NSWorkspace.shared.open(backend.logFileURL) }
-                    .buttonStyle(.secondary)
+                    .buttonStyle(.compact)
                     .help(backend.logFileURL.path)
             }
 
-            if !backend.setupLog.isEmpty { consoleSection }
+            if !backend.setupLog.isEmpty {
+                detailsToggle.frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 
     // MARK: - Console
 
-    private var consoleSection: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-            HStack {
-                Button {
-                    withAnimation(Theme.Animation.standard) { showConsole.toggle() }
-                } label: {
-                    HStack(spacing: Theme.Spacing.xs) {
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .rotationEffect(.degrees(showConsole ? 90 : 0))
-                        Text(showConsole ? "Hide Details" : "Show Details")
-                    }
-                    .foregroundStyle(.secondary)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Show the installer output")
-
-                Spacer()
-
-                if showConsole && !backend.setupLog.isEmpty {
-                    Button {
-                        let pasteboard = NSPasteboard.general
-                        pasteboard.clearContents()
-                        pasteboard.setString(backend.setupLog.joined(separator: "\n"), forType: .string)
-                    } label: {
-                        Label("Copy", systemImage: "doc.on.doc")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Copy the installer output")
-                }
+    private var detailsToggle: some View {
+        Button {
+            withAnimation(Self.consoleAnimation) { showConsole.toggle() }
+        } label: {
+            HStack(spacing: Theme.Spacing.xs) {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .rotationEffect(.degrees(showConsole ? 90 : 0))
+                Text(showConsole ? "Hide Details" : "Show Details")
             }
-            .font(.callout)
-
-            if showConsole {
-                SetupConsole(lines: backend.setupLog)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .font(Theme.Dense.ui)
+        .help("Show the installer output")
+    }
+
+    private var copyLogButton: some View {
+        Button {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(backend.setupLog.joined(separator: "\n"), forType: .string)
+        } label: {
+            Image(systemName: "doc.on.doc")
+        }
+        .buttonStyle(.toolbarIcon)
+        .disabled(backend.setupLog.isEmpty)
+        .accessibilityLabel("Copy")
+        .help("Copy the installer output")
     }
 
     // MARK: - Progress model
@@ -295,37 +258,10 @@ struct SetupView: View {
     // MARK: - Actions
 
     private func startSetup() {
-        let wantsModels = downloadRecommended
         withAnimation(Theme.Animation.standard) { showConsole = false }
-        // Unstructured task: keeps running after RootView swaps SetupView out once the engine is ready.
-        Task { @MainActor [app, backend] in
-            let succeeded = await backend.runSetup()
-            guard succeeded, wantsModels else { return }
-            // AppState mirrors the backend status asynchronously; give it a moment to catch up.
-            for _ in 0..<40 where !app.isBackendReady {
-                try? await Task.sleep(nanoseconds: 250_000_000)
-            }
-            guard app.isBackendReady else { return }
-            await app.refreshModels()
-            for model in Self.recommendedModels where !app.isInstalled(model.id) && app.isDownloading(model.id) == nil {
-                app.download(modelID: model.id)
-            }
-        }
+        // Unstructured task: keeps running after RootView swaps SetupView out once the service is ready.
+        Task { @MainActor [backend] in _ = await backend.runSetup() }
     }
-
-    // MARK: - Recommended models
-
-    struct RecommendedModel {
-        let id: String
-        let name: String
-        let purpose: String
-        let size: String
-    }
-
-    static let recommendedModels: [RecommendedModel] = [
-        RecommendedModel(id: AppSettings.defaultTTSModel, name: "Kokoro", purpose: "speech", size: "~330 MB"),
-        RecommendedModel(id: AppSettings.defaultSTTModel, name: "Whisper Small", purpose: "transcription", size: "~970 MB"),
-    ]
 }
 
 // MARK: - Phases
@@ -340,11 +276,11 @@ private enum SetupPhase: Int, CaseIterable, Identifiable, Comparable {
     var title: String {
         switch self {
         case .prepare: return "Preparing installer"
-        case .python: return "Creating Python 3.12 environment"
-        case .packages: return "Installing PyTorch & Transformers"
+        case .python: return "Preparing the service"
+        case .packages: return "Installing machine-learning libraries"
         case .languageData: return "Adding language data"
         case .verify: return "Verifying installation"
-        case .startEngine: return "Starting the engine"
+        case .startEngine: return "Starting the service"
         }
     }
 
@@ -381,13 +317,12 @@ private struct FactRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: Theme.Spacing.md) {
             Image(systemName: symbol)
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(Color.accentColor)
-                .symbolRenderingMode(.hierarchical)
-                .frame(width: 24)
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.Surface.textSecondary)
+                .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.body.weight(.medium))
-                Text(detail).font(.callout).foregroundStyle(.secondary)
+                Text(title).font(Theme.Dense.uiMedium)
+                Text(detail).font(Theme.Dense.small).foregroundStyle(Theme.Surface.textSecondary)
             }
             Spacer(minLength: 0)
         }
@@ -409,25 +344,25 @@ private struct PhaseRow: View {
                         .foregroundStyle(Theme.Colors.success)
                         .transition(.scale.combined(with: .opacity))
                 case .active:
-                    ProgressView().controlSize(.small)
+                    ProgressView().controlSize(.mini)
                 case .pending:
                     Image(systemName: "circle")
                         .foregroundStyle(.quaternary)
                 }
             }
-            .frame(width: 18, height: 18)
+            .frame(width: 16, height: 16)
 
             Text(phase.title)
                 .foregroundStyle(state == .pending ? .secondary : .primary)
                 .fontWeight(state == .active ? .medium : .regular)
             if state == .active, let subtitle = phase.subtitle {
                 Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(Theme.Dense.small)
+                    .foregroundStyle(Theme.Surface.textSecondary)
             }
             Spacer(minLength: 0)
         }
-        .font(.callout)
+        .font(Theme.Dense.ui)
         .animation(Theme.Animation.standard, value: state)
         .accessibilityElement(children: .combine)
         .accessibilityValue(state == .done ? "Done" : state == .active ? "In progress" : "Pending")
@@ -444,23 +379,23 @@ private struct SetupConsole: View {
                 LazyVStack(alignment: .leading, spacing: 1) {
                     ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
                         Text(line)
-                            .font(Theme.Typography.mono)
+                            .font(Theme.Dense.mono)
                             .foregroundStyle(style(for: line))
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .id(index)
                     }
                 }
                 .textSelection(.enabled)
-                .padding(Theme.Spacing.md)
+                .padding(Theme.Spacing.sm)
             }
             .frame(height: 200)
             .background(
-                RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
-                    .fill(Color(nsColor: .textBackgroundColor).opacity(0.6))
+                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
+                    .fill(Theme.Surface.field)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
-                    .strokeBorder(Theme.Colors.subtleStroke)
+                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
+                    .strokeBorder(Theme.Surface.hairline)
             )
             .onAppear { scrollToEnd(proxy, animated: false) }
             .onChange(of: lines.count) { scrollToEnd(proxy, animated: true) }
@@ -480,7 +415,7 @@ private struct SetupConsole: View {
         let lower = line.lowercased()
         if lower.contains("error") || lower.contains("failed") { return Theme.Colors.danger }
         if lower.hasPrefix("==> warning") || lower.hasPrefix("warning") { return Theme.Colors.warning }
-        if line.hasPrefix("==>") { return .primary }
-        return .secondary
+        if line.hasPrefix("==>") { return Theme.Surface.textPrimary }
+        return Theme.Surface.textSecondary
     }
 }

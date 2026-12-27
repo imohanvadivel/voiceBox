@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -646,17 +647,66 @@ def _resolve_known(model_id: str, stored: dict[str, Any] | None, snapshot: Path 
 def _hub_api():
     from huggingface_hub import HfApi
 
+    _configure_hub_http()
     return HfApi()
+
+
+_hub_http_ready = False
+
+
+def _configure_hub_http() -> None:
+    """Give in-process Hub requests that set no timeout of their own a socket timeout.
+
+    huggingface_hub 0.x sends listing requests (and their Link-header pages) without one, so on a
+    network that drops packets a catalog worker blocked forever and kept its slot: four of them
+    turned every later search offline, even after the network came back. Connect and read now
+    fail after HF_HUB_ETAG_TIMEOUT / HF_HUB_DOWNLOAD_TIMEOUT (10s each by default).
+    """
+    global _hub_http_ready
+    if _hub_http_ready:
+        return
+    _hub_http_ready = True
+    try:
+        from huggingface_hub import configure_http_backend, constants
+        from huggingface_hub.utils._http import _default_backend_factory
+    except ImportError:  # huggingface_hub 1.x has no requests backend to configure
+        return
+    timeout = (constants.HF_HUB_ETAG_TIMEOUT, constants.HF_HUB_DOWNLOAD_TIMEOUT)
+
+    def factory():
+        session = _default_backend_factory()  # keeps the Hub's offline mode and request ids
+        send = session.send
+
+        def send_with_timeout(request, **kwargs):
+            if kwargs.get("timeout") is None:
+                kwargs["timeout"] = timeout
+            return send(request, **kwargs)
+
+        session.send = send_with_timeout
+        return session
+
+    configure_http_backend(backend_factory=factory)
 
 
 _info_cache: dict[str, tuple[float, Model]] = {}
 _info_lock = threading.Lock()
 _INFO_TTL = 600.0
+_INFO_CACHE_LIMIT = 128
+
+
+def _prune_cache(cache: dict, ttl: float, limit: int) -> None:
+    """Caller holds the cache's lock. TTL alone doesn't release unused entries."""
+    cutoff = time.monotonic() - ttl
+    for key in [key for key, value in cache.items() if value[0] <= cutoff]:
+        del cache[key]
+    while len(cache) > limit:
+        del cache[next(iter(cache))]
 
 
 def fetch_hub_model(model_id: str) -> Model | None:
     """Look a repo up on the Hub (cached). None if offline or not found."""
     with _info_lock:
+        _prune_cache(_info_cache, _INFO_TTL, _INFO_CACHE_LIMIT)
         hit = _info_cache.get(model_id)
         if hit and time.monotonic() - hit[0] < _INFO_TTL:
             return copy.deepcopy(hit[1])
@@ -672,6 +722,7 @@ def fetch_hub_model(model_id: str) -> Model | None:
     model = model_from_hub_info(info)
     with _info_lock:
         _info_cache[model_id] = (time.monotonic(), model)
+        _prune_cache(_info_cache, _INFO_TTL, _INFO_CACHE_LIMIT)
     return copy.deepcopy(model)
 
 
@@ -713,14 +764,27 @@ def recommended_model_id(task: str) -> str | None:
 
 
 # --------------------------------------------------------------------------- catalog
+#
+# The catalog is a server-side, cursor-paged view of the Hub listing. Each distinct query
+# (task, search, sort, supported_only) owns one `_CatalogQuery`: a lazily consumed
+# `list_models` iterator (the Hub paginates via Link headers, ~1000 rows per HTTP page) plus
+# the matches pulled so far. A page request pulls from the iterator until the page is full,
+# the Hub is exhausted, or the per-request deadline passes. Cursors are "<query id>:<offset>";
+# when a query expired or failed, the offset is re-derived by replaying the same listing.
 
 _CATALOG_TTL = 600.0
 _catalog_lock = threading.Lock()
-_catalog_cache: dict[tuple, tuple[float, list[Model]]] = {}
+# query id -> (last used, _CatalogQuery)
+_catalog_cache: dict[str, tuple[float, "_CatalogQuery"]] = {}
+# (task, search, sort, supported_only) -> query id, so first pages are shared.
+_catalog_keys: dict[tuple, str] = {}
+_CATALOG_CACHE_LIMIT = 32
+_catalog_workers = threading.BoundedSemaphore(4)
 
 _SORT_KEYS = {"downloads": "downloads", "likes": "likes", "trending": "trending_score"}
 # `config` is part of the listing response (no per-repo request) and gives the model_type.
 _EXPAND = ["downloads", "likes", "library_name", "pipeline_tag", "tags", "gated", "safetensors", "config"]
+CATALOG_PAGE_LIMIT = 200
 
 
 class CatalogUnavailable(Exception):
@@ -735,6 +799,9 @@ _CATALOG_TIMEOUT = 12.0
 
 def _with_deadline(fn, timeout: float):
     """Run `fn` in a daemon thread; raise CatalogUnavailable if it fails or overruns."""
+    workers = _catalog_workers
+    if not workers.acquire(blocking=False):
+        raise CatalogUnavailable("Hugging Face requests are still pending. Try again shortly.")
     box: dict[str, Any] = {}
 
     def run() -> None:
@@ -742,39 +809,21 @@ def _with_deadline(fn, timeout: float):
             box["value"] = fn()
         except BaseException as exc:  # noqa: BLE001 - re-raised below
             box["error"] = exc
+        finally:
+            workers.release()
 
     worker = threading.Thread(target=run, name="hub-catalog", daemon=True)
-    worker.start()
+    try:
+        worker.start()
+    except BaseException:
+        workers.release()
+        raise
     worker.join(timeout)
     if worker.is_alive():
         raise CatalogUnavailable(f"Hugging Face did not respond within {timeout:.0f}s")
     if "error" in box:
         raise CatalogUnavailable(str(box["error"])) from box["error"]
     return box["value"]
-
-
-def _fetch_catalog(task: str, search: str | None, limit: int, sort: str) -> list[Model]:
-    key = (task, (search or "").strip().lower(), limit, sort)
-    with _catalog_lock:
-        hit = _catalog_cache.get(key)
-        if hit and time.monotonic() - hit[0] < _CATALOG_TTL:
-            return copy.deepcopy(hit[1])
-    def fetch() -> list[Any]:
-        return list(
-            _hub_api().list_models(
-                pipeline_tag=PIPELINE_TAGS[task],
-                search=(search or None),
-                sort=_SORT_KEYS.get(sort, "downloads"),
-                limit=limit,
-                expand=_EXPAND,
-            )
-        )
-
-    infos = _with_deadline(fetch, _CATALOG_TIMEOUT)
-    models = [model_from_hub_info(i) for i in infos]
-    with _catalog_lock:
-        _catalog_cache[key] = (time.monotonic(), models)
-    return copy.deepcopy(models)
 
 
 def _matches(model: Model, task: str | None, search: str | None) -> bool:
@@ -786,48 +835,173 @@ def _matches(model: Model, task: str | None, search: str | None) -> bool:
     return True
 
 
+class _CatalogQuery:
+    """One Hub listing consumed page by page. `items` only grows; `lock` serializes pulls."""
+
+    def __init__(self, query_id: str, task: str, search: str | None, sort: str, supported_only: bool):
+        self.id = query_id
+        self.task = task
+        self.search = search
+        self.sort = sort
+        self.supported_only = supported_only
+        self.lock = threading.Lock()
+        self.items: list[Model] = []
+        self.seen: set[str] = set()
+        self.iterator = None
+        self.exhausted = False
+        self.failed = False
+        if supported_only:
+            # Runnable models that aren't tagged `transformers` (the official Kokoro checkpoints)
+            # never come back from the filtered listing, so they lead the first page when they match.
+            for repo_id in KOKORO_REPOS:
+                # Curated entry, stored metadata, or detection by id: no Hub request.
+                model = _resolve_known(repo_id, stored_metadata(repo_id), None)
+                if _matches(model, task, search):
+                    self._keep(model)
+
+    def _listing_args(self) -> dict[str, Any]:
+        args: dict[str, Any] = {
+            "pipeline_tag": PIPELINE_TAGS[self.task],
+            "search": self.search or None,
+            "sort": _SORT_KEYS.get(self.sort, "downloads"),
+            "expand": _EXPAND,
+        }
+        if self.supported_only:
+            # Ask the Hub for transformers repos only: GGUF / MLX / ONNX / Coqui rows would all be
+            # filtered out anyway and otherwise crowd out the runnable ones.
+            args["filter"] = "transformers"
+        return args
+
+    def _keep(self, model: Model) -> None:
+        if model["id"] in self.seen or model["id"] in COMPANION_REPOS:
+            return
+        if self.supported_only and not (model.get("supported") and model.get("task") == self.task):
+            return
+        self.seen.add(model["id"])
+        self.items.append(model)
+
+    def pull(self, want: int, stop: threading.Event) -> None:
+        """Consume the Hub iterator until `want` items are collected (runs in a worker thread)."""
+        with self.lock:
+            if self.failed:
+                # Failed while this request waited for the lock: report it, not an empty page.
+                raise CatalogUnavailable("Hugging Face request failed. Try again.")
+            if stop.is_set() or self.exhausted:
+                return
+            try:
+                if self.iterator is None:
+                    self.iterator = iter(_hub_api().list_models(**self._listing_args()))
+                while len(self.items) < want and not stop.is_set():
+                    try:
+                        info = next(self.iterator)
+                    except StopIteration:
+                        self.exhausted = True
+                        self.iterator = None
+                        return
+                    self._keep(model_from_hub_info(info))
+            except BaseException:
+                # A broken generator can't be resumed; later cursors re-derive from scratch.
+                self.failed = True
+                self.iterator = None
+                raise
+
+
+def _catalog_query(task: str, search: str | None, sort: str, supported_only: bool,
+                   query_id: str | None) -> _CatalogQuery:
+    """The live query for a cursor's id, or the shared one for these parameters."""
+    key = (task, (search or "").strip().lower(), sort, supported_only)
+    with _catalog_lock:
+        _prune_cache(_catalog_cache, _CATALOG_TTL, _CATALOG_CACHE_LIMIT)
+        for stale in [k for k, qid in _catalog_keys.items() if qid not in _catalog_cache]:
+            del _catalog_keys[stale]
+        query = None
+        for qid in (query_id, _catalog_keys.get(key)):
+            hit = _catalog_cache.get(qid) if qid else None
+            if hit and not hit[1].failed and (hit[1].task, (hit[1].search or "").lower(),
+                                               hit[1].sort, hit[1].supported_only) == key:
+                query = hit[1]
+                break
+        if query is None:
+            query = _CatalogQuery(uuid.uuid4().hex[:16], task, (search or "").strip() or None, sort, supported_only)
+        _catalog_cache.pop(query.id, None)  # re-insert so pruning drops the least recently used
+        _catalog_cache[query.id] = (time.monotonic(), query)
+        _catalog_keys[key] = query.id
+        _prune_cache(_catalog_cache, _CATALOG_TTL, _CATALOG_CACHE_LIMIT)
+    return query
+
+
+def _parse_cursor(cursor: str | None) -> tuple[str | None, int]:
+    if not cursor:
+        return None, 0
+    qid, _, offset = cursor.partition(":")
+    try:
+        return (qid or None), max(0, int(offset))
+    except ValueError:
+        raise ValueError("Invalid cursor.") from None
+
+
+def catalog_page(task: str, search: str | None, sort: str, supported_only: bool, limit: int,
+                 cursor: str | None = None, timeout: float | None = None) -> tuple[list[Model], str | None]:
+    """One page of the Hub listing plus the cursor of the next page (None when exhausted).
+
+    Raises CatalogUnavailable when the Hub can't be reached and nothing could be collected.
+    A deadline hit with a partial page returns that page and a cursor to continue from.
+    """
+    query_id, offset = _parse_cursor(cursor)
+    query = _catalog_query(task, search, sort, supported_only, query_id)
+    want = offset + limit
+    if len(query.items) < want and not query.exhausted:
+        stop = threading.Event()
+        try:
+            _with_deadline(lambda: query.pull(want, stop), _CATALOG_TIMEOUT if timeout is None else timeout)
+        except CatalogUnavailable:
+            stop.set()
+            if len(query.items) <= offset:
+                raise
+        finally:
+            stop.set()
+    page = [copy.deepcopy(m) for m in query.items[offset:want]]
+    end = offset + len(page)
+    done = query.exhausted and end >= len(query.items)
+    return page, (None if done else f"{query.id}:{end}")
+
+
 def catalog(
     task: str = TTS,
     search: str | None = None,
     limit: int = 50,
     supported_only: bool = False,
     sort: str = "downloads",
+    cursor: str | None = None,
 ) -> dict[str, Any]:
-    """Search the Hub. Returns {"models": [...], "offline": bool}."""
+    """Search the Hub. Returns {"models": [...], "next_cursor": str | None, "offline": bool}."""
     if task not in PIPELINE_TAGS:
         raise ValueError(f"Unknown task '{task}'. Use 'tts' or 'stt'.")
-    limit = max(1, min(int(limit), 200))
+    limit = max(1, min(int(limit), CATALOG_PAGE_LIMIT))
     installed = installed_map()
     try:
-        # Over-fetch when filtering so the page isn't nearly empty.
-        fetch_limit = min(limit * 4, 400) if supported_only else limit
-        models = _fetch_catalog(task, search, fetch_limit, sort)
+        models, next_cursor = catalog_page(task, search, sort, supported_only, limit, cursor)
         offline = False
     except CatalogUnavailable as exc:
         log.info("catalog offline: %s", exc)
-        seen: dict[str, Model] = {}
-        for m in list(installed.values()) + [_curated_model(e["id"]) for e in _CURATED]:
-            if m["id"] not in seen and _matches(m, task, search):
-                seen[m["id"]] = m
-        models = list(seen.values())
         offline = True
+        if cursor:
+            # A later page failed: keep the cursor so the app can retry from the same spot.
+            models, next_cursor = [], cursor
+        else:
+            seen: dict[str, Model] = {}
+            for m in list(installed.values()) + [_curated_model(e["id"]) for e in _CURATED]:
+                if m["id"] not in seen and _matches(m, task, search) and (m["supported"] or not supported_only):
+                    seen[m["id"]] = m
+            models, next_cursor = list(seen.values()), None
 
-    out: list[Model] = []
     for model in models:
-        if model["id"] in COMPANION_REPOS:
-            continue
         if model["id"] in installed:
-            local = installed[model["id"]]
             model["installed"] = True
-            model["size_bytes"] = local["size_bytes"]
+            model["size_bytes"] = installed[model["id"]]["size_bytes"]
         else:
             model["installed"] = False
-        if supported_only and not model["supported"]:
-            continue
-        out.append(model)
-        if len(out) >= limit:
-            break
-    return {"models": out, "offline": offline}
+    return {"models": models, "next_cursor": next_cursor, "offline": offline}
 
 
 def clear_caches() -> None:
@@ -835,6 +1009,7 @@ def clear_caches() -> None:
     invalidate_installed_cache()
     with _catalog_lock:
         _catalog_cache.clear()
+        _catalog_keys.clear()
     with _info_lock:
         _info_cache.clear()
 

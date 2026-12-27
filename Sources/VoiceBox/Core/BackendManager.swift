@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Darwin
 import Foundation
+import ServiceManagement
 
 /// Lifecycle state of the local Python engine.
 enum BackendStatus: Equatable, Sendable {
@@ -30,9 +31,9 @@ enum BackendStatus: Equatable, Sendable {
         case .notInstalled: return "Not installed"
         case .installing: return "Installing…"
         case .starting: return "Starting…"
-        case .ready: return "Engine ready"
-        case .failed: return "Engine error"
-        case .stopped: return "Engine stopped"
+        case .ready: return "Service ready"
+        case .failed: return "Service error"
+        case .stopped: return "Service stopped"
         }
     }
 }
@@ -48,10 +49,17 @@ final class BackendManager: ObservableObject {
     /// Full streamed output of the most recent `runSetup()` invocation.
     @Published private(set) var setupLog: [String] = []
     @Published private(set) var isSettingUp = false
+    @Published private(set) var startsAtLogin = false
+    @Published private(set) var loginNeedsApproval = false
+    @Published private(set) var isBackgroundService = false
+    @Published private(set) var isUpdatingLogin = false
 
     let api: APIClient
 
+    private let loginService: any LoginServiceControlling
     private var process: Process?
+    private var connectedInstanceID: String?
+    private var monitorTask: Task<Void, Never>?
     private var setupProcess: Process?
     private var logHandle: FileHandle?
     private var recentOutput: [String] = []
@@ -62,14 +70,37 @@ final class BackendManager: ObservableObject {
     private var startGeneration = 0
     private var terminationObserver: NSObjectProtocol?
 
-    init(api: APIClient = APIClient()) {
+    init(api: APIClient = APIClient(), loginService: (any LoginServiceControlling)? = nil) {
         self.api = api
+        self.loginService = loginService ?? LoginService()
         self.status = FileManager.default.isExecutableFile(atPath: AppPaths.python.path) ? .stopped : .notInstalled
+        refreshLoginStatus()
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.terminateSynchronously() }
         }
+    }
+
+    deinit {
+        startTask?.cancel()
+        monitorTask?.cancel()
+        if let terminationObserver { NotificationCenter.default.removeObserver(terminationObserver) }
+        // App-owned children must not outlive a discarded manager. Login services
+        // have no Process here and deliberately keep running independently.
+        for child in [process, setupProcess].compactMap({ $0 }) {
+            child.terminationHandler = nil
+            (child.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+            (child.standardError as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+            if child.isRunning {
+                Self.signalProcessGroup(of: child, SIGTERM)
+                Task.detached {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    if child.isRunning { Self.killProcessGroup(of: child) }
+                }
+            }
+        }
+        try? logHandle?.close()
     }
 
     // MARK: - Discovery
@@ -108,7 +139,66 @@ final class BackendManager: ObservableObject {
                 dir = parent
             }
         }
+        #if DEBUG
+        // Xcode runs the binary from DerivedData, so fall back to the repo this file was compiled from.
+        let repoBackend = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()  // Core
+            .deletingLastPathComponent()  // VoiceBox
+            .deletingLastPathComponent()  // Sources
+            .deletingLastPathComponent()  // repo root
+            .appendingPathComponent("backend")
+        if valid(repoBackend) { return repoBackend.standardizedFileURL }
+        #endif
         return nil
+    }
+
+    // MARK: - Login service
+
+    var canStartAtLogin: Bool { loginService.isAvailable && isInstalled }
+
+    func refreshLoginStatus() {
+        startsAtLogin = loginService.status == .enabled || loginService.status == .requiresApproval
+        loginNeedsApproval = loginService.status == .requiresApproval
+    }
+
+    func openLoginSettings() { SMAppService.openSystemSettingsLoginItems() }
+
+    /// Discover the independent service even when launch-on-open is disabled.
+    func connectOnLaunch() async {
+        refreshLoginStatus()
+        if await connectToRunningService() { return }
+        if AppSettings.launchBackendOnStart || startsAtLogin { await start() }
+    }
+
+    func setStartsAtLogin(_ enabled: Bool) async throws {
+        guard !isUpdatingLogin else { return }
+        isUpdatingLogin = true
+        defer { isUpdatingLogin = false; refreshLoginStatus() }
+        let wasRunning = status.isReady || status == .starting
+        if enabled {
+            try ServiceRuntime.writeSettings()
+            await stop()
+            guard status == .stopped else {
+                throw ServiceError("Stop the current service before enabling login startup.")
+            }
+            do {
+                try await loginService.setEnabled(true)
+                refreshLoginStatus()
+                await start()
+            } catch {
+                refreshLoginStatus()
+                if wasRunning && !startsAtLogin { await start() }
+                throw error
+            }
+        } else {
+            await stop()
+            guard status == .stopped || status == .notInstalled else {
+                throw ServiceError("Stop the current service before disabling login startup.")
+            }
+            try await loginService.setEnabled(false)
+            refreshLoginStatus()
+            if wasRunning { await start() }
+        }
     }
 
     // MARK: - Lifecycle
@@ -116,7 +206,8 @@ final class BackendManager: ObservableObject {
     /// Starts the backend if installed and not already running/starting.
     func startIfNeeded() {
         guard isInstalled else { status = .notInstalled; return }
-        if process?.isRunning == true || startTask != nil { return }
+        if status.isReady || process?.isRunning == true || startTask != nil { return }
+        status = .starting
         startGeneration += 1
         let generation = startGeneration
         startTask = Task { [weak self] in
@@ -134,12 +225,57 @@ final class BackendManager: ObservableObject {
 
     func restart() async {
         await stop()
+        guard status == .stopped || status == .notInstalled else { return }
         await start()
     }
 
     func stop() async {
-        startTask?.cancel()
+        let wasStarting = status == .starting
+        let pendingStart = startTask
+        pendingStart?.cancel()
         startTask = nil
+        startGeneration += 1
+        await pendingStart?.value
+        monitorTask?.cancel()
+        monitorTask = nil
+        if process == nil, startsAtLogin, !isBackgroundService {
+            _ = await connectToRunningService()
+            monitorTask?.cancel()
+            monitorTask = nil
+            if wasStarting, !isBackgroundService {
+                // A helper may still be importing Python before publishing discovery.
+                // Stop the registered job even though its HTTP address isn't ready yet.
+                do { try await loginService.terminate() }
+                catch { status = .failed(error.localizedDescription); return }
+            }
+        }
+        if process == nil, let runtime = ServiceRuntime.read(), runtime.instanceId == connectedInstanceID {
+            intentionalStop = true
+            await api.shutdown()
+            let deadline = Date().addingTimeInterval(5)
+            while Self.isRunning(runtime), Date() < deadline {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            if Self.isRunning(runtime) {
+                do {
+                    guard runtime.background else {
+                        throw ServiceError("The service is still shutting down. Try again in a moment.")
+                    }
+                    try await loginService.terminate()
+                    let killDeadline = Date().addingTimeInterval(2)
+                    while Self.isRunning(runtime), Date() < killDeadline {
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                    }
+                    guard !Self.isRunning(runtime) else {
+                        throw ServiceError("The background service couldn't be stopped. Check Login Items in System Settings.")
+                    }
+                }
+                catch { status = .failed(error.localizedDescription); return }
+            }
+            cleanupProcess()
+            status = isInstalled ? .stopped : .notInstalled
+            return
+        }
         guard let proc = process, proc.isRunning else { cleanupProcess(); status = isInstalled ? .stopped : .notInstalled; return }
         intentionalStop = true
         await api.shutdown()
@@ -156,8 +292,27 @@ final class BackendManager: ObservableObject {
     }
 
     private func launch() async {
+        if await connectToRunningService() { return }
+        guard !Task.isCancelled else { return }
+        refreshLoginStatus()
+        if startsAtLogin {
+            status = .starting
+            do {
+                try ServiceRuntime.writeSettings()
+                try await loginService.start(restart: false)
+                let deadline = Date().addingTimeInterval(60)
+                while Date() < deadline {
+                    guard !Task.isCancelled else { return }
+                    if await connectToRunningService() { return }
+                    try await Task.sleep(nanoseconds: 300_000_000)
+                }
+                throw ServiceError("The Local LLM Service didn't start within 60 seconds. See the service log for details.")
+            } catch is CancellationError { return }
+            catch { status = .failed(error.localizedDescription) }
+            return
+        }
         guard let backendDir = backendDirectory else {
-            status = .failed("Couldn't find the VoiceBox backend folder. Set VOICEBOX_BACKEND_DIR or reinstall the app.")
+            status = .failed("Couldn't find the service files inside VoiceBox. Reinstall the app (developers: set VOICEBOX_BACKEND_DIR).")
             return
         }
         status = .starting
@@ -202,7 +357,7 @@ final class BackendManager: ObservableObject {
         do {
             try proc.run()
         } catch {
-            status = .failed("Couldn't launch Python: \(error.localizedDescription)")
+            status = .failed("Couldn't launch the local LLM service: \(error.localizedDescription)")
             return
         }
         process = proc
@@ -215,12 +370,14 @@ final class BackendManager: ObservableObject {
             if let info = try? await api.health(timeout: 1.5), info.status == "ok" {
                 health = info
                 status = .ready
+                connectedInstanceID = info.instanceId
+                startMonitoring()
                 writeLog("===== backend ready (device: \(info.device ?? "?")) =====\n")
                 return
             }
             try? await Task.sleep(nanoseconds: 400_000_000)
         }
-        status = .failed("The engine didn't start within 60 seconds. See backend.log for details.")
+        status = .failed("The service didn't start within 60 seconds. Choose Local LLM Service → Show Service Log for details.")
         // Keep this message instead of the generic "exited unexpectedly" from the termination handler.
         intentionalStop = true
         proc.terminate()
@@ -236,7 +393,12 @@ final class BackendManager: ObservableObject {
                 // Health poll will confirm promptly; kick one now for snappier startup.
                 Task { [weak self] in
                     guard let self, let info = try? await self.api.health(timeout: 2), info.status == "ok" else { return }
-                    if self.status == .starting { self.health = info; self.status = .ready }
+                    if self.status == .starting {
+                        self.health = info
+                        self.connectedInstanceID = info.instanceId
+                        self.status = .ready
+                        self.startMonitoring()
+                    }
                 }
             }
         }
@@ -249,22 +411,103 @@ final class BackendManager: ObservableObject {
         cleanupProcess()
         if wasIntentional { return }
         let tail = recentOutput.suffix(6).joined(separator: "\n")
-        status = .failed(tail.isEmpty ? "The engine exited unexpectedly (code \(code))."
-                                      : "The engine exited unexpectedly (code \(code)):\n\(tail)")
+        status = .failed(tail.isEmpty ? "The service exited unexpectedly (code \(code))."
+                                      : "The service exited unexpectedly (code \(code)):\n\(tail)")
+    }
+
+    /// Verify discovery against /health; never adopt a different server on a reused port.
+    @discardableResult
+    private func connectToRunningService() async -> Bool {
+        guard let runtime = ServiceRuntime.read() else { return false }
+        let discoveredAPI = APIClient(baseURL: URL(string: "http://127.0.0.1:\(runtime.port)"))
+        guard let info = try? await discoveredAPI.health(timeout: 1.5),
+              !Task.isCancelled, info.status == "ok", info.instanceId == runtime.instanceId,
+              info.background == runtime.background else { return false }
+        port = runtime.port
+        api.baseURL = discoveredAPI.baseURL
+        health = info
+        connectedInstanceID = runtime.instanceId
+        isBackgroundService = runtime.background
+        status = .ready
+        startMonitoring()
+        return true
+    }
+
+    /// Watches an independent (login) service without polling: a kqueue process-exit source
+    /// wakes us only when its process ends. App-owned children use their termination handler.
+    private func startMonitoring() {
+        monitorTask?.cancel()
+        guard process == nil, let pid = ServiceRuntime.read()?.pid, pid > 0 else { return }
+        monitorTask = Task { [weak self] in
+            await Self.waitForExit(pid: pid)
+            guard !Task.isCancelled, let self, self.status.isReady else { return }
+            await self.verifyIndependentService()
+        }
+    }
+
+    /// One health check of an independent service (on exit or when the app becomes active).
+    func verifyConnection() {
+        guard status.isReady, process == nil else { return }
+        Task { await verifyIndependentService() }
+    }
+
+    private func verifyIndependentService() async {
+        let info = try? await api.health(timeout: 2)
+        if let info, info.instanceId == connectedInstanceID {
+            health = info
+            return
+        }
+        status = .starting
+        if await connectToRunningService() { return }
+        cleanupProcess()
+        status = .failed("The Local LLM Service disconnected. Start it again from the Local LLM Service menu.")
+    }
+
+    /// Suspends until process `pid` exits (or the task is cancelled).
+    nonisolated private static func waitForExit(pid: pid_t) async {
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit,
+                                                      queue: .global(qos: .utility))
+        let once = ResumeOnce()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                once.set(continuation)
+                source.setEventHandler { once.resume() }
+                source.setCancelHandler { once.resume() }
+                source.resume()
+                // Exited before the source was armed.
+                if kill(pid, 0) != 0 && errno == ESRCH { once.resume() }
+            }
+        } onCancel: {
+            source.cancel()
+        }
+        source.cancel()
+    }
+
+    private static func isRunning(_ runtime: ServiceRuntime) -> Bool {
+        // A replaced descriptor belongs to a new instance; don't wait on a reused PID.
+        if let current = ServiceRuntime.read(), current.instanceId != runtime.instanceId { return false }
+        return kill(runtime.pid, 0) == 0 || errno == EPERM
     }
 
     private func cleanupProcess() {
+        monitorTask?.cancel()
+        monitorTask = nil
         if let proc = process {
             (proc.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
             (proc.standardError as? Pipe)?.fileHandleForReading.readabilityHandler = nil
         }
         process = nil
+        connectedInstanceID = nil
+        isBackgroundService = false
+        api.baseURL = nil
+        port = nil
         health = nil
         logHandle?.synchronizeFile()
     }
 
     /// Called on app quit: must finish synchronously.
     func terminateSynchronously() {
+        monitorTask?.cancel()
         startTask?.cancel()
         if let setup = setupProcess, setup.isRunning {
             // bash + uv/pip children: signal the whole group or the installers keep running.
@@ -288,7 +531,7 @@ final class BackendManager: ObservableObject {
     func runSetup() async -> Bool {
         guard !isSettingUp else { return false }
         guard let backendDir = backendDirectory else {
-            status = .failed("Couldn't find the VoiceBox backend folder.")
+            status = .failed("Couldn't find the service files inside VoiceBox. Reinstall the app.")
             return false
         }
         let script = backendDir.appendingPathComponent("setup_env.sh")
@@ -296,7 +539,7 @@ final class BackendManager: ObservableObject {
             status = .failed("Setup script is missing at \(script.path).")
             return false
         }
-        if process?.isRunning == true { await stop() }
+        if process?.isRunning == true || isBackgroundService { await stop() }
 
         isSettingUp = true
         setupLog = []
@@ -357,7 +600,7 @@ final class BackendManager: ObservableObject {
         writeLog("===== setup finished with code \(exitCode) =====\n")
 
         if exitCode == 0 && isInstalled {
-            setupLog.append("Environment ready. Starting engine…")
+            setupLog.append("Environment ready. Starting service…")
             status = .stopped
             await start()
             return true
@@ -378,7 +621,7 @@ final class BackendManager: ObservableObject {
 
     /// `Process` spawns each child as the leader of its own process group, so `-pid` addresses it
     /// together with everything it started.
-    private static func signalProcessGroup(of proc: Process, _ sig: Int32) {
+    nonisolated private static func signalProcessGroup(of proc: Process, _ sig: Int32) {
         let pid = proc.processIdentifier
         guard pid > 0 else { return }
         if getpgid(pid) == pid {
@@ -388,13 +631,16 @@ final class BackendManager: ObservableObject {
         }
     }
 
-    private static func killProcessGroup(of proc: Process) {
+    nonisolated private static func killProcessGroup(of proc: Process) {
         signalProcessGroup(of: proc, SIGKILL)
     }
 
-    /// Removes the Python environment (used for "Reinstall engine").
+    /// Removes the Python environment (used for "Reinstall service").
     func removeEnvironment() async throws {
         await stop()
+        guard status == .stopped || status == .notInstalled else {
+            throw ServiceError("The service must be stopped before reinstalling its environment.")
+        }
         if FileManager.default.fileExists(atPath: AppPaths.venv.path) {
             try FileManager.default.removeItem(at: AppPaths.venv)
         }
@@ -418,9 +664,15 @@ final class BackendManager: ObservableObject {
         env["TOKENIZERS_PARALLELISM"] = "false"
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONPATH"] = backendDir.path
+        env["PYTHONPYCACHEPREFIX"] = AppPaths.pycache.path
         env["VOICEBOX_APP_SUPPORT"] = AppPaths.appSupport.path
         // Lets the backend exit on its own if the app dies without a clean quit.
         env["VOICEBOX_PARENT_PID"] = String(getpid())
+        env.removeValue(forKey: "VOICEBOX_BACKGROUND_SERVICE")
+        // Xcode's Metal API Validation (MTL_DEBUG_LAYER etc.) is inherited and makes PyTorch MPS kernels abort.
+        for key in env.keys where key.hasPrefix("MTL_") || key.hasPrefix("METAL_") {
+            env.removeValue(forKey: key)
+        }
         env.removeValue(forKey: "PYTHONHOME")
         env.removeValue(forKey: "VIRTUAL_ENV")
         if let token = AppSettings.hfToken {
@@ -497,5 +749,33 @@ final class BackendManager: ObservableObject {
         }
         guard ok == 0 else { return nil }
         return Int(UInt16(bigEndian: addr.sin_port))
+    }
+}
+
+/// Resumes a continuation exactly once, even if `resume()` races `set(_:)`.
+private final class ResumeOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var resumed = false
+
+    func set(_ continuation: CheckedContinuation<Void, Never>) {
+        lock.lock()
+        if resumed {
+            lock.unlock()
+            continuation.resume()
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func resume() {
+        lock.lock()
+        guard !resumed else { lock.unlock(); return }
+        resumed = true
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume()
     }
 }

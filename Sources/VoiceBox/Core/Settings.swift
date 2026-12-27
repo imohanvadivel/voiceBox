@@ -6,6 +6,11 @@ import SwiftUI
 /// Well-known on-disk locations used by the app and the backend (see CONTRACT.md, "Runtime paths").
 enum AppPaths {
     static let appSupport: URL = {
+        if let path = ProcessInfo.processInfo.environment["VOICEBOX_APP_SUPPORT"], !path.isEmpty {
+            let directory = URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
+            ensureDirectory(directory)
+            return directory
+        }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
         let dir = base.appendingPathComponent("VoiceBox", isDirectory: true)
@@ -23,6 +28,11 @@ enum AppPaths {
     }
     static var historyIndex: URL { history.appendingPathComponent("history.json") }
     static var backendLog: URL { appSupport.appendingPathComponent("backend.log") }
+    /// Python's bytecode cache (`PYTHONPYCACHEPREFIX`). Kept out of the backend sources, which live
+    /// inside the signed app bundle: writing `__pycache__` there would break its code signature.
+    static var pycache: URL { appSupport.appendingPathComponent("pycache", isDirectory: true) }
+    static var serviceRuntime: URL { appSupport.appendingPathComponent("service.json") }
+    static var serviceSettings: URL { appSupport.appendingPathComponent("service-settings.json") }
 
     static func ensureDirectory(_ url: URL) {
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -36,13 +46,17 @@ enum SettingsKey {
     static let selectedTTSModel = "selectedTTSModel"
     static let selectedSTTModel = "selectedSTTModel"
     static let selectedVoicePrefix = "selectedVoice."   // + model id
+    /// Speed for models without their own (`speedPrefix` + model id), set in Settings.
     static let defaultSpeed = "defaultSpeed"
+    static let speedPrefix = "speed."   // + model id
     static let autoplay = "autoplay"
     static let launchBackendOnStart = "launchBackendOnStart"
     static let hfToken = "hfToken"
     static let sttLanguage = "sttLanguage"
     static let sttTimestamps = "sttTimestamps"
     static let saveToHistory = "saveToHistory"
+    /// The starter-models screen was finished or skipped (or wasn't needed).
+    static let starterModelsSeen = "onboarding.starterModelsSeen"
 }
 
 /// Typed, UserDefaults-backed settings. Static accessors so any layer can read them.
@@ -89,9 +103,11 @@ enum AppSettings {
         set { defaults.set(newValue, forKey: SettingsKey.launchBackendOnStart) }
     }
 
+    /// Always true: every take is kept in the history pane until the user deletes it, so it can be
+    /// replayed and exported after relaunch. Kept as a property for source compatibility.
     static var saveToHistory: Bool {
-        get { defaults.bool(forKey: SettingsKey.saveToHistory) }
-        set { defaults.set(newValue, forKey: SettingsKey.saveToHistory) }
+        get { true }
+        set { _ = newValue }
     }
 
     /// Optional Hugging Face token (for gated models / higher rate limits). Empty → nil.
@@ -109,5 +125,15 @@ enum AppSettings {
 
     static func setSelectedVoice(_ voice: String?, for modelID: String) {
         defaults.set(voice, forKey: SettingsKey.selectedVoicePrefix + modelID)
+    }
+
+    /// Speed picked for one model in the Text to Speech strip; nil = use `defaultSpeed`.
+    static func speed(for modelID: String) -> Double? {
+        let value = defaults.double(forKey: SettingsKey.speedPrefix + modelID)
+        return value > 0 ? value : nil
+    }
+
+    static func setSpeed(_ speed: Double?, for modelID: String) {
+        defaults.set(speed, forKey: SettingsKey.speedPrefix + modelID)
     }
 }

@@ -25,6 +25,18 @@ final class AudioRecorder: ObservableObject {
     private var outputURL: URL?
     private var startDate: Date?
     private var timer: Timer?
+    private var isStarting = false
+    private var recordingGeneration = 0
+
+    deinit {
+        timer?.invalidate()
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+        }
+        if #available(macOS 15.0, *) { outputFile?.close() }
+        if let outputURL { try? FileManager.default.removeItem(at: outputURL) }
+    }
 
     static func currentPermission() -> Permission {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
@@ -54,13 +66,18 @@ final class AudioRecorder: ObservableObject {
 
     /// Starts recording to a new temp WAV file. Throws if the mic is unavailable or permission denied.
     func start() async throws {
-        guard !isRecording else { return }
+        guard !isRecording, !isStarting else { return }
+        isStarting = true
+        recordingGeneration += 1
+        let generation = recordingGeneration
+        defer { if generation == recordingGeneration { isStarting = false } }
         lastError = nil
         guard await requestPermission() else {
             let message = "Microphone access is off. Enable it in System Settings › Privacy & Security › Microphone."
             lastError = message
             throw RecorderError.permissionDenied(message)
         }
+        guard generation == recordingGeneration, !Task.isCancelled else { throw CancellationError() }
 
         let engine = AVAudioEngine()
         let input = engine.inputNode
@@ -126,6 +143,8 @@ final class AudioRecorder: ObservableObject {
             try engine.start()
         } catch {
             input.removeTap(onBus: 0)
+            if #available(macOS 15.0, *) { file.close() }
+            try? FileManager.default.removeItem(at: url)
             throw RecorderError.failed("Couldn't start the microphone: \(error.localizedDescription)")
         }
 
@@ -151,6 +170,8 @@ final class AudioRecorder: ObservableObject {
     /// Stops recording and returns the finished WAV file URL (nil if nothing was recording).
     @discardableResult
     func stop() -> URL? {
+        recordingGeneration += 1
+        isStarting = false
         guard isRecording else { return nil }
         engine?.inputNode.removeTap(onBus: 0)
         engine?.stop()

@@ -5,21 +5,29 @@ import UniformTypeIdentifiers
 /// Plain-text editor for the Speak screen, backed by `NSTextView`.
 ///
 /// Compared to SwiftUI's `TextEditor` it adds: comfortable insets, reliable focus reporting,
-/// and dropping text files (.txt, .md, .rtf, …) straight into the text at the drop point.
+/// dropping text files (.txt, .md, .rtf, …) straight into the text at the drop point, and
+/// undoable programmatic changes (inserting a sample can be reverted with ⌘Z).
 struct SpeechTextEditor: NSViewRepresentable {
     @Binding var text: String
     @Binding var isFocused: Bool
     @Binding var isDropTargeted: Bool
     /// Increment to move keyboard focus into the editor.
     var focusTrigger: Int = 0
-    var font: NSFont = .systemFont(ofSize: 15)
-    static let insets = NSSize(width: 14, height: 14)
+    var font: NSFont = SpeechTextEditor.defaultFont
+    /// 13pt monospaced, matching `Theme.Dense.editor`.
+    static let defaultFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+    /// About 1.5× line height for the 13pt editor font.
+    static let lineSpacing: CGFloat = 6
+    static let insets = NSSize(width: 20, height: 16)
+    static var textColor: NSColor { NSColor(Theme.Surface.textPrimary) }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSScrollView()
+        let scrollView = SpeechEditorScrollView()
         scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.horizontalScrollElasticity = .none
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
@@ -35,7 +43,7 @@ struct SpeechTextEditor: NSViewRepresentable {
         textView.isIncrementalSearchingEnabled = true
         textView.drawsBackground = false
         textView.font = font
-        textView.textColor = .labelColor
+        textView.textColor = Self.textColor
         textView.insertionPointColor = .controlAccentColor
         textView.textContainerInset = Self.insets
         textView.textContainer?.lineFragmentPadding = 0
@@ -47,29 +55,38 @@ struct SpeechTextEditor: NSViewRepresentable {
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.containerSize = NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude)
         let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = 3
+        paragraph.lineSpacing = Self.lineSpacing
+        paragraph.lineBreakMode = .byWordWrapping
         textView.defaultParagraphStyle = paragraph
-        textView.typingAttributes = [.font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph]
+        textView.typingAttributes = [.font: font, .foregroundColor: Self.textColor, .paragraphStyle: paragraph]
         textView.string = text
         textView.setAccessibilityLabel("Text to speak")
 
         let coordinator = context.coordinator
-        textView.onFocusChange = { focused in coordinator.setFocused(focused) }
-        textView.onDropTargetChange = { targeted in coordinator.setDropTargeted(targeted) }
+        textView.onFocusChange = { [weak coordinator] focused in coordinator?.setFocused(focused) }
+        textView.onDropTargetChange = { [weak coordinator] targeted in coordinator?.setDropTargeted(targeted) }
 
         scrollView.documentView = textView
         coordinator.textView = textView
         return scrollView
     }
 
+    static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
+        if let textView = scrollView.documentView as? DropTextView {
+            textView.onFocusChange = nil
+            textView.onDropTargetChange = nil
+            textView.delegate = nil
+            textView.undoManager?.removeAllActions()
+        }
+        coordinator.textView = nil
+        scrollView.documentView = nil
+    }
+
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let textView = scrollView.documentView as? DropTextView else { return }
         if textView.string != text {
-            let selection = textView.selectedRange()
-            textView.string = text
-            let length = (text as NSString).length
-            textView.setSelectedRange(NSRange(location: min(selection.location, length), length: 0))
+            context.coordinator.replaceAll(in: textView, with: text)
         }
         if context.coordinator.lastFocusTrigger != focusTrigger {
             context.coordinator.lastFocusTrigger = focusTrigger
@@ -91,9 +108,28 @@ struct SpeechTextEditor: NSViewRepresentable {
             self.lastFocusTrigger = parent.focusTrigger
         }
 
+        /// True while an outside change is being applied, so it isn't echoed back mid-update.
+        private var isApplyingExternalChange = false
+
         func textDidChange(_ notification: Notification) {
-            guard let textView = notification.object as? NSTextView else { return }
+            guard !isApplyingExternalChange, let textView = notification.object as? NSTextView else { return }
             parent.text = textView.string
+        }
+
+        /// Replaces the whole text through the text system so the change lands on the undo stack
+        /// (setting `string` directly would leave stale undo ranges behind). The caret moves to the end.
+        func replaceAll(in textView: NSTextView, with newText: String) {
+            let range = NSRange(location: 0, length: (textView.string as NSString).length)
+            isApplyingExternalChange = true
+            defer { isApplyingExternalChange = false }
+            if textView.shouldChangeText(in: range, replacementString: newText) {
+                textView.replaceCharacters(in: range, with: newText)
+                textView.didChangeText()
+                textView.undoManager?.setActionName("Replace Text")
+            } else {
+                textView.string = newText
+            }
+            textView.setSelectedRange(NSRange(location: (newText as NSString).length, length: 0))
         }
 
         func setFocused(_ focused: Bool) {
@@ -108,6 +144,24 @@ struct SpeechTextEditor: NSViewRepresentable {
                 guard let self, self.parent.isDropTargeted != targeted else { return }
                 self.parent.isDropTargeted = targeted
             }
+        }
+    }
+}
+
+/// Keep wrapping tied to the viewport, including after SwiftUI resizes the editor.
+final class SpeechEditorScrollView: NSScrollView {
+    override func tile() {
+        super.tile()
+        guard let textView = documentView as? NSTextView else { return }
+        let width = contentSize.width
+        if textView.frame.width != width {
+            textView.setFrameSize(NSSize(width: width, height: textView.frame.height))
+        }
+        let containerWidth = max(0, width - 2 * textView.textContainerInset.width)
+        if textView.textContainer?.containerSize.width != containerWidth {
+            textView.textContainer?.containerSize = NSSize(
+                width: containerWidth, height: CGFloat.greatestFiniteMagnitude
+            )
         }
     }
 }

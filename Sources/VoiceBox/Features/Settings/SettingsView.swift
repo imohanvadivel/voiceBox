@@ -9,12 +9,14 @@ struct SettingsView: View {
                 .tabItem { Label("General", systemImage: "gearshape") }
             ModelsSettingsTab()
                 .tabItem { Label("Models", systemImage: "square.stack.3d.up") }
-            EngineSettingsTab()
-                .tabItem { Label("Engine", systemImage: "cpu") }
+            ServiceSettingsTab()
+                .tabItem { Label("Local LLM Service", systemImage: "cpu") }
             AboutSettingsTab()
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
-        .frame(width: 540)
+        .frame(width: 520)
+        .font(Theme.Dense.ui)
+        .controlSize(.small)
         .scenePadding()
     }
 }
@@ -22,15 +24,13 @@ struct SettingsView: View {
 // MARK: - General
 
 private struct GeneralSettingsTab: View {
-    @EnvironmentObject private var history: HistoryStore
-    @EnvironmentObject private var player: AudioPlayer
+    @EnvironmentObject private var backend: BackendManager
 
     @AppStorage(SettingsKey.defaultSpeed) private var defaultSpeed = 1.0
     @AppStorage(SettingsKey.autoplay) private var autoplay = true
     @AppStorage(SettingsKey.launchBackendOnStart) private var launchBackendOnStart = true
-    @AppStorage(SettingsKey.saveToHistory) private var saveToHistory = true
 
-    @State private var confirmClear = false
+    @State private var loginError: String?
 
     var body: some View {
         Form {
@@ -46,49 +46,55 @@ private struct GeneralSettingsTab: View {
                         }
                         .frame(minWidth: 180)
                         Text(String(format: "%.2f×", defaultSpeed))
-                            .font(.body.monospacedDigit())
+                            .font(Theme.Dense.digits)
                             .foregroundStyle(.secondary)
                             .frame(width: 48, alignment: .trailing)
                     }
                 }
-                .help("Speaking rate used for new generations")
+                .help("Speaking rate for models you haven't picked a speed for in the Text to Speech strip")
                 Toggle("Play speech automatically when it's ready", isOn: $autoplay)
             }
 
             Section {
-                Toggle("Start the engine when VoiceBox opens", isOn: $launchBackendOnStart)
+                Toggle("Start Local LLM Service at login", isOn: Binding(
+                    get: { backend.startsAtLogin },
+                    set: { enabled in
+                        Task {
+                            do { try await backend.setStartsAtLogin(enabled) }
+                            catch { loginError = error.localizedDescription }
+                        }
+                    }
+                ))
+                .disabled((!backend.canStartAtLogin && !backend.startsAtLogin) || backend.isUpdatingLogin || backend.isSettingUp)
+                if backend.isUpdatingLogin {
+                    ProgressView("Updating background service…").controlSize(.small)
+                }
+                if backend.loginNeedsApproval {
+                    Text("Allow VoiceBox to run in the background in macOS Login Items.")
+                        .foregroundStyle(.secondary)
+                    Button("Open Login Items Settings") { backend.openLoginSettings() }
+                }
+                if !backend.canStartAtLogin {
+                    Text("Complete setup and open the built VoiceBox.app to enable login startup.")
+                        .font(Theme.Dense.small).foregroundStyle(.secondary)
+                }
+                Toggle("Start the service when VoiceBox opens", isOn: $launchBackendOnStart)
+                    .disabled(backend.startsAtLogin)
             } header: {
                 Text("Startup")
             } footer: {
-                Text("When off, start the engine from the sidebar or the Engine menu.")
+                Text("Login startup runs the service in the background, even after you quit VoiceBox. Opening VoiceBox connects to it. Models load when first used.")
                     .settingsFootnote()
-            }
-
-            Section {
-                Toggle("Save generated speech and transcripts", isOn: $saveToHistory)
-                LabeledContent("Saved items") {
-                    HStack(spacing: Theme.Spacing.sm) {
-                        Text("\(history.entries.count) · \(formatBytes(history.totalAudioBytes))")
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                        Button("Show") { NSWorkspace.shared.open(history.directory) }
-                        Button("Clear…", role: .destructive) { confirmClear = true }
-                            .disabled(history.entries.isEmpty)
-                    }
-                }
-            } header: {
-                Text("History")
             }
         }
         .formStyle(.grouped)
-        .confirmationDialog("Clear all history?", isPresented: $confirmClear, titleVisibility: .visible) {
-            Button("Clear All History", role: .destructive) {
-                player.stop()
-                history.clear()
-            }
-            Button("Cancel", role: .cancel) {}
+        .denseSettingsForm()
+        .alert("Couldn't update login startup", isPresented: Binding(
+            get: { loginError != nil }, set: { if !$0 { loginError = nil } }
+        )) {
+            Button("OK", role: .cancel) { loginError = nil }
         } message: {
-            Text("This deletes \(history.entries.count) items and their audio files.")
+            Text(loginError ?? "")
         }
     }
 }
@@ -120,7 +126,7 @@ private struct ModelsSettingsTab: View {
                 LabeledContent("Location") {
                     HStack(spacing: Theme.Spacing.sm) {
                         Text(abbreviatedPath(storagePath))
-                            .font(Theme.Typography.mono)
+                            .font(Theme.Dense.mono)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -143,8 +149,8 @@ private struct ModelsSettingsTab: View {
                 }
                 HStack {
                     Spacer()
-                    Button("Manage Models…") {
-                        app.selectedSection = .models
+                    Button("Browse Models…") {
+                        app.modelBrowserTask = app.selectedTask.modelTask
                         NSApp.windows.first { $0.identifier?.rawValue.hasPrefix("main") == true }?.makeKeyAndOrderFront(nil)
                     }
                 }
@@ -157,14 +163,14 @@ private struct ModelsSettingsTab: View {
                     .onSubmit(saveToken)
                 HStack(spacing: Theme.Spacing.sm) {
                     if tokenSaved {
-                        Label("Saved — engine restarted", systemImage: "checkmark.circle.fill")
+                        Label("Saved — service restarted", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(Theme.Colors.success)
-                            .font(.callout)
+                            .font(Theme.Dense.ui)
                             .transition(.opacity)
                     } else if !hfToken.isEmpty {
                         Label("A token is set", systemImage: "key.fill")
                             .foregroundStyle(.secondary)
-                            .font(.callout)
+                            .font(Theme.Dense.ui)
                     }
                     Spacer()
                     if !hfToken.isEmpty {
@@ -188,6 +194,7 @@ private struct ModelsSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .denseSettingsForm()
         .onAppear { tokenDraft = hfToken }
         .task { await app.refreshStorage() }
     }
@@ -225,7 +232,7 @@ private struct ModelsSettingsTab: View {
         guard trimmed != hfToken else { return }
         hfToken = trimmed
         tokenDraft = trimmed
-        // The token is passed to the engine via its environment, so restart it if running.
+        // The token is passed to the service via its environment, so restart it if running.
         if backend.isInstalled, backend.status.isReady || backend.status == .starting {
             Task { await backend.restart() }
             withAnimation { tokenSaved = true }
@@ -237,9 +244,9 @@ private struct ModelsSettingsTab: View {
     }
 }
 
-// MARK: - Engine
+// MARK: - Local LLM service
 
-private struct EngineSettingsTab: View {
+private struct ServiceSettingsTab: View {
     @EnvironmentObject private var app: AppState
     @EnvironmentObject private var backend: BackendManager
 
@@ -249,26 +256,30 @@ private struct EngineSettingsTab: View {
     var body: some View {
         Form {
             Section("Status") {
-                LabeledContent("Engine") {
+                LabeledContent("Local LLM Service") {
                     StatusPill(status: backend.status)
                 }
                 if case .failed(let message) = backend.status {
                     Text(message)
-                        .font(Theme.Typography.mono)
+                        .font(Theme.Dense.mono)
                         .foregroundStyle(Theme.Colors.danger)
                         .textSelection(.enabled)
                         .lineLimit(8)
                 }
                 LabeledContent("Compute device") { Text(deviceLabel) }
+                LabeledContent("Runs") {
+                    Text(backend.isBackgroundService ? "In the background" : "With VoiceBox")
+                }
                 LabeledContent("Address") {
                     Text(backend.port.map { "127.0.0.1:\($0)" } ?? "—")
-                        .font(Theme.Typography.mono)
+                        .font(Theme.Dense.mono)
                         .textSelection(.enabled)
                 }
             }
 
+            // Diagnostic details, useful when reporting a problem.
             Section("Versions") {
-                LabeledContent("Engine") { Text(backend.health?.version ?? "—").monospacedDigit() }
+                LabeledContent("Local LLM Service") { Text(backend.health?.version ?? "—").monospacedDigit() }
                 LabeledContent("Python") { Text(backend.health?.python ?? "—").monospacedDigit() }
                 LabeledContent("PyTorch") { Text(backend.health?.torch ?? "—").monospacedDigit() }
             }
@@ -291,7 +302,7 @@ private struct EngineSettingsTab: View {
             Section {
                 LabeledContent("Environment") {
                     Text(abbreviated(AppPaths.venv.path))
-                        .font(Theme.Typography.mono)
+                        .font(Theme.Dense.mono)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -301,24 +312,25 @@ private struct EngineSettingsTab: View {
                     Text(backend.isInstalled ? "Installed" : "Not installed")
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button(backend.isInstalled ? "Reinstall Environment…" : "Set Up Environment…") {
+                    Button(backend.isInstalled ? "Reinstall Service…" : "Set Up Service…") {
                         if backend.isInstalled { confirmReinstall = true } else { reinstall() }
                     }
-                    .disabled(backend.isSettingUp || isWorking)
+                    .disabled(backend.isSettingUp || isWorking || backend.status.isBusy || backend.isUpdatingLogin)
                 }
             } header: {
-                Text("Python Environment")
+                Text("Installation")
             } footer: {
-                Text("Reinstalling removes the Python environment and downloads it again (a few GB). Downloaded models are kept.")
+                Text("Reinstalling removes the service and downloads it again (a few GB). Downloaded models are kept.")
                     .settingsFootnote()
             }
         }
         .formStyle(.grouped)
-        .confirmationDialog("Reinstall the Python environment?", isPresented: $confirmReinstall, titleVisibility: .visible) {
+        .denseSettingsForm()
+        .confirmationDialog("Reinstall the local LLM service?", isPresented: $confirmReinstall, titleVisibility: .visible) {
             Button("Reinstall", role: .destructive, action: reinstall)
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("The engine will stop and its packages will be downloaded again. Your models and history are not affected.")
+            Text("The service will stop and its packages will be downloaded again. Your models and history are not affected.")
         }
     }
 
@@ -326,15 +338,15 @@ private struct EngineSettingsTab: View {
     private var primaryControl: some View {
         switch backend.status {
         case .ready:
-            Button("Restart Engine") { run { await backend.restart() } }
+            Button("Restart Service") { run { await backend.restart() } }
             Button("Stop") { run { await backend.stop() } }
         case .starting, .installing:
             Button("Starting…") {}.disabled(true)
         case .stopped, .failed:
-            Button("Start Engine") { run { await backend.start() } }
+            Button("Start Service") { run { await backend.start() } }
                 .disabled(!backend.isInstalled)
         case .notInstalled:
-            Button("Start Engine") {}.disabled(true)
+            Button("Start Service") {}.disabled(true)
         }
     }
 
@@ -365,10 +377,9 @@ private struct EngineSettingsTab: View {
             do {
                 if backend.isInstalled { try await backend.removeEnvironment() }
                 // Open the main window so the user sees SetupView's progress.
-                app.selectedSection = .speak
                 await backend.runSetup()
             } catch {
-                app.report(error, context: "Couldn't remove the Python environment")
+                app.report(error, context: "Couldn't remove the local LLM service")
             }
         }
     }
@@ -381,16 +392,16 @@ private struct AboutSettingsTab: View {
         VStack(spacing: Theme.Spacing.md) {
             Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
-                .frame(width: 72, height: 72)
+                .frame(width: 64, height: 64)
             VStack(spacing: Theme.Spacing.xxs) {
                 Text("VoiceBox")
-                    .font(Theme.Typography.title)
+                    .font(.system(size: 15, weight: .semibold))
                 Text("Version \(version)")
-                    .font(.callout)
+                    .font(Theme.Dense.digits)
                     .foregroundStyle(.secondary)
             }
-            Text("Private, on-device text to speech and transcription. Models run locally with Hugging Face Transformers — your text and audio never leave this Mac.")
-                .font(.callout)
+            Text("Private, on-device text to speech and transcription. Open models from Hugging Face run locally, so your text and audio never leave this Mac.")
+                .font(Theme.Dense.ui)
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: 380)
@@ -399,10 +410,10 @@ private struct AboutSettingsTab: View {
                 Link("Kokoro", destination: URL(string: "https://huggingface.co/hexgrad/Kokoro-82M")!)
                 Link("Whisper", destination: URL(string: "https://huggingface.co/openai/whisper-small")!)
             }
-            .font(.callout)
+            .font(Theme.Dense.ui)
             .padding(.top, Theme.Spacing.xs)
             Text("Model licenses are set by their authors. Check each model's page before commercial use.")
-                .font(.caption)
+                .font(Theme.Dense.small)
                 .foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center)
         }
@@ -420,6 +431,11 @@ private struct AboutSettingsTab: View {
 
 private extension View {
     func settingsFootnote() -> some View {
-        font(.caption).foregroundStyle(.secondary)
+        font(Theme.Dense.small).foregroundStyle(.secondary)
+    }
+
+    /// Native grouped form with 12pt rows and small controls.
+    func denseSettingsForm() -> some View {
+        font(Theme.Dense.ui).controlSize(.small)
     }
 }

@@ -20,19 +20,27 @@ if ProcessInfo.processInfo.environment["VOICEBOX_NO_SDK_WORKAROUND"] == nil,
     swiftFlags = ["-plugin-path", xcodeMacroPlugins]
 }
 
+// Release builds favor a small binary: size-optimized code and dead-code stripping.
+// (build_app.sh also strips local symbols from the bundled executables.)
+let releaseSwiftFlags: [SwiftSetting] = [.unsafeFlags(["-Osize"], .when(configuration: .release))]
+let releaseLinkerFlags: [LinkerSetting] = [.unsafeFlags(["-Xlinker", "-dead_strip"], .when(configuration: .release))]
+
 let package = Package(
     name: "VoiceBox",
     platforms: [
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "VoiceBox", targets: ["VoiceBox"])
+        .executable(name: "VoiceBox", targets: ["VoiceBox"]),
+        .executable(name: "VoiceBoxService", targets: ["VoiceBoxService"])
     ],
     targets: [
+        .executableTarget(name: "VoiceBoxService", path: "Sources/VoiceBoxService",
+                          swiftSettings: releaseSwiftFlags, linkerSettings: releaseLinkerFlags),
         .executableTarget(
             name: "VoiceBox",
             path: "Sources/VoiceBox",
-            swiftSettings: [.unsafeFlags(swiftFlags)],
+            swiftSettings: [.unsafeFlags(swiftFlags)] + releaseSwiftFlags,
             linkerSettings: [
                 .unsafeFlags([
                     "-Xlinker", "-sectcreate",
@@ -40,7 +48,7 @@ let package = Package(
                     "-Xlinker", "__info_plist",
                     "-Xlinker", infoPlistPath,
                 ])
-            ]
+            ] + releaseLinkerFlags
         )
     ],
     swiftLanguageVersions: [.v5]

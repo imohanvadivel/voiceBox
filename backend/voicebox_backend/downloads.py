@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from collections import deque
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,8 @@ log = logging.getLogger("voicebox.downloads")
 
 ACTIVE_STATES = {"queued", "downloading"}
 FINISHED_KEEP_SECONDS = 600.0
+MAX_FINISHED_JOBS = 64
+MAX_ACTIVE_JOBS = 3
 POLL_INTERVAL = 0.4
 
 # --------------------------------------------------------------------------- file selection
@@ -202,13 +205,17 @@ class DownloadManager:
     def _prune(self) -> None:
         cutoff = time.time() - FINISHED_KEEP_SECONDS
         with self._lock:
-            for jid in [j.id for j in self._jobs.values()
-                        if not j.active and j.finished_at and j.finished_at < cutoff]:
-                del self._jobs[jid]
+            finished = sorted((j for j in self._jobs.values()
+                               if not j.active and not (j.thread and j.thread.is_alive())),
+                              key=lambda j: j.finished_at or j.created_at, reverse=True)
+            for index, job in enumerate(finished):
+                if index >= MAX_FINISHED_JOBS or (job.finished_at and job.finished_at < cutoff):
+                    del self._jobs[job.id]
 
     # ---- start / cancel
 
     def start(self, model_id: str) -> dict[str, Any]:
+        self._prune()
         model_id = (model_id or "").strip()
         if not registry.valid_repo_id(model_id):
             raise DownloadError(f"'{model_id}' is not a valid Hugging Face model id (expected 'owner/name').")
@@ -216,6 +223,8 @@ class DownloadManager:
             for job in self._jobs.values():
                 if job.model_id == model_id and job.active:
                     return job.to_dict()
+            if sum(j.active or bool(j.thread and j.thread.is_alive()) for j in self._jobs.values()) >= MAX_ACTIVE_JOBS:
+                raise DownloadError("Up to three model downloads can run at once. Wait for one to finish or cancel it.", 429)
             # A just-cancelled job for this model may still be removing its partial files;
             # the new job waits for it so that cleanup can't delete the fresh download.
             previous = [j.thread for j in self._jobs.values()
@@ -306,9 +315,14 @@ class DownloadManager:
             log.warning("download of %s failed: %s", job.model_id, exc)
             self._set(job, status="failed", error=_friendly_error(exc))
         finally:
-            if job.cancel_event.is_set():
-                self._cleanup_cancelled(job.model_id, was_complete)
-            registry.invalidate_installed_cache()
+            try:
+                if job.cancel_event.is_set():
+                    self._cleanup_cancelled(job.model_id, was_complete)
+                registry.invalidate_installed_cache()
+            finally:
+                with self._lock:
+                    job.process = None
+                    job.thread = None
 
     def _plan(self, model: dict[str, Any]) -> list[_Target]:
         from huggingface_hub import HfApi
@@ -336,25 +350,38 @@ class DownloadManager:
             proc = subprocess.Popen(cmd, cwd=pkg_parent, env=env, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.PIPE, text=True)
             job.process = proc
-        stderr_lines: list[str] = []
-        reader = threading.Thread(target=lambda: stderr_lines.extend(proc.stderr), daemon=True)
+        stderr_chunks = deque(maxlen=16)  # retain at most 64K characters, including unterminated lines
+
+        def read_errors():
+            while chunk := proc.stderr.read(4096):
+                stderr_chunks.append(chunk)
+
+        reader = threading.Thread(target=read_errors, daemon=True)
         reader.start()
-        while proc.poll() is None:
+        try:
+            while proc.poll() is None:
+                if job.cancel_event.is_set():
+                    proc.terminate()
+                    return
+                self._set(job, downloaded_bytes=sum(t.bytes_on_disk() for t in targets))
+                time.sleep(POLL_INTERVAL)
+            reader.join(timeout=2)
             if job.cancel_event.is_set():
-                proc.terminate()
+                return
+            if proc.returncode != 0:
+                message = _child_error("".join(stderr_chunks).splitlines()) or f"download process exited with code {proc.returncode}"
+                raise RuntimeError(message)
+        finally:
+            if proc.poll() is None:
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-                return
-            self._set(job, downloaded_bytes=sum(t.bytes_on_disk() for t in targets))
-            time.sleep(POLL_INTERVAL)
-        reader.join(timeout=2)
-        if job.cancel_event.is_set():
-            return
-        if proc.returncode != 0:
-            message = _child_error(stderr_lines) or f"download process exited with code {proc.returncode}"
-            raise RuntimeError(message)
+                    proc.wait()
+            reader.join(timeout=2)
+            proc.stderr.close()
+            with self._lock:
+                job.process = None
 
     def _cleanup_cancelled(self, model_id: str, was_complete: bool) -> None:
         """Remove partial files of a cancelled download (keeps previously complete models)."""

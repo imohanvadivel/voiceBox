@@ -45,7 +45,7 @@ enum TranscribeAudioConverter {
             switch self {
             case .empty: return "The audio file is empty."
             case .unsupported(let name): return "“\(name)” isn't a supported audio format. Try \(TranscribeAudioConverter.supportedSummary)."
-            case .failed(let message): return "Couldn't convert the audio: \(message)"
+            case .failed: return "Couldn't read this audio. Try saving it as WAV or MP3 and adding it again."
             }
         }
     }
@@ -60,9 +60,15 @@ enum TranscribeAudioConverter {
     /// Converts `input` to 16 kHz mono WAV off the main thread. Formats Core Audio can't decode (e.g. Ogg Vorbis)
     /// are passed through untouched so the backend (soundfile/librosa) can try decoding them.
     static func prepare(_ input: URL) async throws -> Output {
-        try await Task.detached(priority: .userInitiated) {
-            try prepareSync(input)
-        }.value
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try prepareSync(input)
+        }
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
     }
 
     private static func prepareSync(_ input: URL) throws -> Output {

@@ -17,6 +17,7 @@ from typing import Any
 
 import numpy as np
 
+from .. import params as P
 from .base import TTSEngine, VoiceInfo, apply_speed, dtype_kwargs, to_mono_float32
 
 log = logging.getLogger("voicebox.engines.tts")
@@ -48,6 +49,17 @@ def split_sentences(text: str, max_chars: int) -> list[str]:
     if current:
         chunks.append(current)
     return chunks
+
+
+_SENTENCE_END = re.compile(r"(?<=[.!?;:。！？])\s+|\n+")
+
+
+def sentences(text: str, max_chars: int) -> list[str]:
+    """One chunk per sentence (long sentences still split at ~max_chars)."""
+    out: list[str] = []
+    for sentence in _SENTENCE_END.split((text or "").strip()):
+        out.extend(split_sentences(sentence, max_chars))
+    return out
 
 
 def _join(parts: list[np.ndarray], sample_rate: int, gap_s: float = 0.12) -> np.ndarray:
@@ -104,14 +116,25 @@ class VitsEngine(TTSEngine):
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_id)
         self.model = VitsModel.from_pretrained(self.model_id, **dtype_kwargs()).to(self.device).eval()
         self.sample_rate = int(self.model.config.sampling_rate)
+        # VitsModel copies these from its config in __init__ and reads them on every forward.
+        cfg = self.model.config
+        self._noise_defaults = (float(cfg.noise_scale), float(cfg.noise_scale_duration))
+        # MMS tokenizers drop punctuation (normalize=True, no phonemizer), so the model can't
+        # hear sentence ends: generate sentence by sentence and put the pause in between.
+        tok = self.tokenizer
+        self._per_sentence = bool(getattr(tok, "normalize", False)) and not getattr(tok, "phonemize", False)
 
-    def synthesize(self, text, voice=None, speed=1.0, language=None):
+    def synthesize(self, text, voice=None, speed=1.0, language=None, params=None):
         import torch
 
-        chunks = split_sentences(text, self.max_chars)
+        params = params or {}
+        chunks = (sentences if getattr(self, "_per_sentence", False) else split_sentences)(text, self.max_chars)
+        noise, noise_duration = getattr(self, "_noise_defaults", (0.667, 0.8))
 
         def run() -> np.ndarray:
             self.model.speaking_rate = float(min(max(speed or 1.0, 0.25), 4.0))
+            self.model.noise_scale = float(params.get("noise_scale", noise))
+            self.model.noise_scale_duration = float(params.get("noise_scale_duration", noise_duration))
             parts = []
             for chunk in chunks:
                 inputs = self.tokenizer(chunk, return_tensors="pt").to(self.device)
@@ -122,7 +145,11 @@ class VitsEngine(TTSEngine):
                 parts.append(to_mono_float32(wav))
             return _join(parts, self.sample_rate)
 
-        return self._run_with_fallback(run), self.sample_rate
+        def seeded_run() -> np.ndarray:
+            with P.seeded(params.get("seed")):
+                return run()
+
+        return self._run_with_fallback(seeded_run), self.sample_rate
 
 
 # =============================================================================== SpeechT5
@@ -206,9 +233,10 @@ class SpeechT5Engine(TTSEngine):
     def default_voice(self) -> str | None:
         return SPEECHT5_DEFAULT_VOICE
 
-    def synthesize(self, text, voice=None, speed=1.0, language=None):
+    def synthesize(self, text, voice=None, speed=1.0, language=None, params=None):
         import torch
 
+        params = params or {}
         key = voice or SPEECHT5_DEFAULT_VOICE
         if key not in {v["id"] for v in SPEECHT5_VOICES}:
             raise ValueError(f"Unknown SpeechT5 voice '{key}'")
@@ -225,7 +253,12 @@ class SpeechT5Engine(TTSEngine):
                 parts.append(to_mono_float32(wav))
             return _join(parts, self.sample_rate)
 
-        audio = self._run_with_fallback(run)
+        def seeded_run() -> np.ndarray:
+            # The decoder prenet applies dropout even in eval mode, so takes vary.
+            with P.seeded(params.get("seed")):
+                return run()
+
+        audio = self._run_with_fallback(seeded_run)
         return apply_speed(audio, speed), self.sample_rate
 
 
@@ -263,6 +296,15 @@ def bark_voices() -> list[VoiceInfo]:
     return voices
 
 
+# Bark's tokenizer (bert-base-multilingual-cased) has no "…", "—", "–" or curly quotes: they
+# become [UNK]. Map them to the ASCII forms it knows ("...", "-", "'", '"').
+_BARK_PUNCT = str.maketrans({"…": "...", "—": " - ", "–": " - ", "‘": "'", "’": "'", "“": '"', "”": '"'})
+
+
+def bark_normalize_text(text: str) -> str:
+    return re.sub(r"[ \t]{2,}", " ", (text or "").translate(_BARK_PUNCT))
+
+
 class BarkEngine(TTSEngine):
     sample_rate = 24000
     max_chars = 200  # Bark generates ~13s per call; keep chunks short.
@@ -281,9 +323,17 @@ class BarkEngine(TTSEngine):
     def default_voice(self) -> str | None:
         return BARK_DEFAULT_VOICE
 
-    def synthesize(self, text, voice=None, speed=1.0, language=None):
+    def synthesize(self, text, voice=None, speed=1.0, language=None, params=None):
         import torch
 
+        params = params or {}
+        text = bark_normalize_text(text)
+        # BarkModel.generate routes `semantic_*` / `coarse_*` / `fine_*` kwargs to the sub-models.
+        gen: dict[str, Any] = {}
+        if "text_temperature" in params:
+            gen["semantic_temperature"] = float(params["text_temperature"])
+        if "waveform_temperature" in params:
+            gen["coarse_temperature"] = float(params["waveform_temperature"])
         preset = voice or (f"v2/{language[:2].lower()}_speaker_0" if language and language[:2].lower()
                            in BARK_LANGUAGES else BARK_DEFAULT_VOICE)
         chunks = split_sentences(text, self.max_chars)
@@ -298,15 +348,22 @@ class BarkEngine(TTSEngine):
                         k: v.to(self.device) for k, v in inputs["history_prompt"].items()
                     }
                 with torch.inference_mode():
-                    wav = self.model.generate(**inputs, pad_token_id=self.processor.tokenizer.pad_token_id)
+                    wav = self.model.generate(**inputs, **gen, pad_token_id=self.processor.tokenizer.pad_token_id)
                 parts.append(to_mono_float32(wav))
             return _join(parts, self.sample_rate, gap_s=0.2)
 
-        audio = self._run_with_fallback(run)
+        def seeded_run() -> np.ndarray:
+            with P.seeded(params.get("seed")):
+                return run()
+
+        audio = self._run_with_fallback(seeded_run)
         return apply_speed(audio, speed), self.sample_rate
 
 
 # =============================================================================== generic pipeline
+
+
+MUSICGEN_FRAME_RATE = 50  # EnCodec 32 kHz: 50 token frames per second
 
 
 class PipelineTTSEngine(TTSEngine):
@@ -320,20 +377,218 @@ class PipelineTTSEngine(TTSEngine):
 
         self.pipe = pipeline("text-to-speech", model=self.model_id, device=self.device, **dtype_kwargs())
         self.sample_rate = 0
+        cfg = getattr(self.pipe.model, "config", None)
+        self._musicgen = str(getattr(cfg, "model_type", "")).startswith("musicgen")
+        encoder = getattr(cfg, "audio_encoder", None)
+        self._frame_rate = int(getattr(encoder, "frame_rate", 0) or MUSICGEN_FRAME_RATE)
 
-    def synthesize(self, text, voice=None, speed=1.0, language=None):
+    def _generate_kwargs(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not getattr(self, "_musicgen", False):
+            return {}
+        gen: dict[str, Any] = {}
+        if "duration" in params:
+            gen["max_new_tokens"] = max(1, int(round(float(params["duration"]) * self._frame_rate)))
+        if "guidance_scale" in params:
+            gen["guidance_scale"] = float(params["guidance_scale"])
+        if "temperature" in params:
+            gen["temperature"] = float(params["temperature"])
+        return gen
+
+    def synthesize(self, text, voice=None, speed=1.0, language=None, params=None):
+        params = params or {}
         chunks = split_sentences(text, self.max_chars)
+        gen = self._generate_kwargs(params)
 
         def run() -> tuple[np.ndarray, int]:
             parts, sr = [], 16000
             for chunk in chunks:
-                out = self.pipe(chunk)
+                out = self.pipe(chunk, generate_kwargs=dict(gen)) if gen else self.pipe(chunk)
                 if isinstance(out, list):
                     out = out[0]
                 sr = int(out.get("sampling_rate") or sr)
                 parts.append(to_mono_float32(out["audio"]))
             return _join(parts, sr), sr
 
-        audio, sr = self._run_with_fallback(run)
+        def seeded_run() -> tuple[np.ndarray, int]:
+            with P.seeded(params.get("seed")):
+                return run()
+
+        audio, sr = self._run_with_fallback(seeded_run)
         self.sample_rate = sr
         return apply_speed(audio, speed), sr
+
+
+# =============================================================================== capabilities
+#
+# Verified against transformers 4.57:
+# - VitsModel.__init__ copies config.speaking_rate / noise_scale / noise_scale_duration onto
+#   the model; forward() uses length_scale = 1 / speaking_rate, `noise_scale_duration` for the
+#   stochastic duration predictor and `noise_scale` for the prior latents (torch.randn).
+#   VitsTokenizer with normalize=True and no phonemizer (MMS) strips every character outside
+#   its vocab (digits, punctuation); phonemizing checkpoints (vits-ljs) run espeak with
+#   preserve_punctuation=True, which also reads digits as words.
+# - SpeechT5SpeechDecoderPrenet._consistent_dropout runs torch.bernoulli even in eval mode,
+#   so generate_speech is stochastic. It has no speed control (we time-stretch).
+# - BarkModel.generate strips `semantic_` / `coarse_` / `fine_` prefixes and passes the rest to
+#   each sub-model; semantic and coarse sample (do_sample=True, temperature 0.7 in the suno
+#   generation configs), fine always samples at its own 0.5. Its BERT tokenizer keeps CAPS
+#   (do_lower_case=false) and has "♪" and "[" "]" but no "…", "—" or curly quotes.
+# - MusicgenForConditionalGeneration.generate deep-copies the generation config and applies
+#   max_new_tokens (50 frames per second of audio), guidance_scale (> 1 enables
+#   classifier-free guidance) and temperature (do_sample=True by default).
+
+_VITS_DEFAULTS = (0.667, 0.8)  # VitsConfig defaults for noise_scale, noise_scale_duration
+_BARK_TEMPERATURE = 0.7
+
+
+def _vits_flavour(model_id: str) -> dict[str, Any]:
+    """{'mms': bool, 'uroman': bool, 'noise': float, 'noise_duration': float} from cached files."""
+    tok = P.snapshot_json(model_id, "tokenizer_config.json") or {}
+    cfg = P.snapshot_json(model_id, "config.json") or {}
+    if tok:
+        mms = bool(tok.get("normalize")) and not tok.get("phonemize")
+        uroman = bool(tok.get("is_uroman"))
+    else:  # not downloaded: MMS repos are named facebook/mms-tts-<iso639-3>
+        mms = "mms-tts" in model_id.lower()
+        uroman = False
+    return {
+        "mms": mms,
+        "uroman": uroman,
+        "noise": float(cfg.get("noise_scale", _VITS_DEFAULTS[0])),
+        "noise_duration": float(cfg.get("noise_scale_duration", _VITS_DEFAULTS[1])),
+    }
+
+
+def _is_english(model: dict[str, Any]) -> bool:
+    model_id = (model.get("id") or "").lower()
+    m = re.search(r"mms-tts-([a-z]{3})\b", model_id)
+    if m:
+        return m.group(1) == "eng"
+    langs = [str(x).lower() for x in model.get("languages") or []]
+    return not langs or any(x.startswith("en") or x == "eng" for x in langs)
+
+
+_PLAIN_SAMPLES = [
+    P.sample("welcome", "Welcome", "hand.wave",
+             "Hello! Welcome to VoiceBox. Ready to bring your words to life?\n\n"
+             "Take a breath and listen. Where shall we go next? Somewhere wonderful!\n\n"
+             "The train leaves at seven forty-five from platform twelve. Try another voice, or change the speed."),
+    P.sample("pauses", "Pauses", "ellipsis", "First, take a breath. Then let it go. Slowly."),
+    P.sample("question", "Questions", "questionmark.bubble",
+             "Are you coming with us? Or would you rather stay here?"),
+    P.sample("excitement", "Excitement", "exclamationmark.bubble", "This is amazing! Absolutely amazing!"),
+    P.sample("numbers", "Spelled-out numbers", "number",
+             "The train leaves at seven forty-five from platform twelve, and a ticket costs nineteen dollars."),
+    P.sample("abbreviations", "Abbreviations", "textformat.abc",
+             "Doctor Patel lives at forty-two Baker Street, apartment three B."),
+    P.sample("narration", "Narration", "book",
+             "Once upon a time, in a quiet village by the sea, there lived an old lighthouse keeper "
+             "who knew every star by name."),
+]
+
+
+def vits_capabilities(model: dict[str, Any], voice: str | None = None, language: str | None = None) -> dict[str, Any]:
+    f = _vits_flavour(model.get("id") or "")
+    english = _is_english(model)
+    parameters = [
+        P.speed(help="Speaking rate. VITS changes the timing natively."),
+        P.number("noise_scale", "Expressiveness", min=0.0, max=1.5, step=0.05, default=round(f["noise"], 3),
+                 help="How much the intonation varies. Higher sounds livelier but less stable; 0 is flat."),
+        P.number("noise_scale_duration", "Rhythm variation", min=0.0, max=1.5, step=0.05,
+                 default=round(f["noise_duration"], 3),
+                 help="How much the length of each sound varies. 0 gives the same timing every time."),
+        P.seed(),
+    ]
+    samples = list(_PLAIN_SAMPLES) if english else []
+    return {"parameters": parameters, "samples": samples}
+
+
+def speecht5_capabilities(model: dict[str, Any], voice: str | None = None, language: str | None = None) -> dict[str, Any]:
+    parameters = [
+        P.speed(help="Applied after generation by time-stretching, so the pitch stays the same."),
+        P.seed(help="SpeechT5 adds a little randomness to every take. Fix the seed to repeat one exactly. "
+                    "Leave empty for random."),
+    ]
+    return {"parameters": parameters, "samples": list(_PLAIN_SAMPLES)}
+
+
+_BARK_CUES = ("[laughter]", "[laughs]", "[sighs]", "[music]", "[gasps]", "[clears throat]")
+
+
+def bark_capabilities(model: dict[str, Any], voice: str | None = None, language: str | None = None) -> dict[str, Any]:
+    gen = P.snapshot_json(model.get("id") or "", "generation_config.json") or {}
+    text_t = float((gen.get("semantic_config") or {}).get("temperature") or _BARK_TEMPERATURE)
+    wave_t = float((gen.get("coarse_acoustics_config") or {}).get("temperature") or _BARK_TEMPERATURE)
+    parameters = [
+        P.speed(help="Applied after generation by time-stretching, so the pitch stays the same."),
+        P.number("text_temperature", "Text temperature", min=0.1, max=1.5, step=0.05, default=round(text_t, 3),
+                 help="Randomness of what is said and how. Higher is more expressive and surprising; "
+                      "lower follows the text more closely."),
+        P.number("waveform_temperature", "Waveform temperature", min=0.1, max=1.5, step=0.05,
+                 default=round(wave_t, 3),
+                 help="Randomness of the sound itself. Lower is cleaner, higher is livelier but can add artifacts."),
+        P.seed(help="Bark is generative and every take differs. Fix the seed to repeat a take. "
+                    "Leave empty for random."),
+    ]
+    samples = [
+        P.sample("welcome", "Welcome", "hand.wave",
+                 "[clears throat] Hello! Welcome to VoiceBox.\n\n"
+                 "Wait... we made it? [gasps] We really made it! [laughs]\n\n"
+                 "[sighs] What a day. And, uh — what should we try NEXT?\n\n"
+                 "♪ A little tune to end the day ♪"),
+        P.sample("laughter", "Laughter", "face.smiling",
+                 "And then he walked straight into the glass door. [laughs] I still can't believe it."),
+        P.sample("sigh", "Sigh", "wind", "[sighs] Another Monday. Okay, coffee first, then everything else."),
+        P.sample("surprise", "Surprise", "exclamationmark.bubble", "[gasps] Is that really you? It's been years!"),
+        P.sample("hesitation", "Hesitation", "ellipsis",
+                 "So, uh... I was thinking — maybe — we could, um, try again tomorrow?"),
+        P.sample("emphasis", "Emphasis", "textformat.size.larger", "No, no. I said the BLUE one, not the red one."),
+        P.sample("singing", "Singing", "music.note", "♪ Oh, the morning sun is rising and the coffee's on the stove ♪"),
+    ]
+    return {"parameters": parameters, "samples": samples}
+
+
+def _is_musicgen(model: dict[str, Any]) -> bool:
+    model_id = model.get("id") or ""
+    if "musicgen" in model_id.lower():
+        return True
+    cfg = P.snapshot_json(model_id, "config.json") or {}
+    return str(cfg.get("model_type", "")).startswith("musicgen")
+
+
+def pipeline_capabilities(model: dict[str, Any], voice: str | None = None, language: str | None = None) -> dict[str, Any]:
+    if not _is_musicgen(model):
+        return {
+            "parameters": [P.speed(help="Applied after generation by time-stretching, so the pitch stays the same.")],
+            "samples": [_PLAIN_SAMPLES[0]],
+        }
+    gen = P.snapshot_json(model.get("id") or "", "generation_config.json") or {}
+    max_tokens = int(gen.get("max_new_tokens") or 1500)
+    duration = int(min(30, max(1, round(max_tokens / MUSICGEN_FRAME_RATE))))
+    guidance = float(gen.get("guidance_scale") or 3.0)
+    temperature = float(gen.get("temperature") or 1.0)
+    parameters = [
+        P.number("duration", "Duration", kind="int", min=1, max=30, step=1, default=duration, group="basic",
+                 unit="s", help="Length of each clip. Shorter clips generate much faster."),
+        P.number("guidance_scale", "Prompt guidance", min=1.0, max=10.0, step=0.5, default=guidance,
+                 help="How closely the music follows the description. Higher is more literal; "
+                      "1 turns guidance off and generates faster."),
+        P.number("temperature", "Temperature", min=0.1, max=2.0, step=0.05, default=temperature,
+                 help="Randomness of the music. Lower is more predictable, higher more adventurous."),
+        P.seed(help="Every run is different. Fix the seed to get the same clip again. Leave empty for random."),
+    ]
+    samples = [
+        P.sample("welcome", "Lo-fi rain", "cloud.rain",
+                 "Calm lo-fi beat with soft piano chords, warm bass and gentle rain in the background, 75 BPM"),
+        P.sample("lofi", "Lo-fi", "headphones",
+                 "Lo-fi hip hop beat with mellow piano, soft vinyl crackle and a relaxed groove, 80 BPM"),
+        P.sample("cinematic", "Cinematic", "film",
+                 "Epic orchestral score with booming drums, soaring strings and brass, building to a heroic climax"),
+        P.sample("synthpop", "Synth-pop", "pianokeys",
+                 "Upbeat 80s synth-pop with punchy drums, bright arpeggiated synths and a catchy bassline, 120 BPM"),
+        P.sample("acoustic", "Acoustic", "guitars",
+                 "Warm acoustic folk guitar with gentle fingerpicking and light percussion, calm and hopeful"),
+        P.sample("ambient", "Ambient", "cloud",
+                 "Dreamy ambient pads with slow evolving textures and distant chimes, peaceful and spacious"),
+    ]
+    return {"parameters": parameters, "samples": samples}

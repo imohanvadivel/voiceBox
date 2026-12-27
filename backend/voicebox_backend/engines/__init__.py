@@ -7,6 +7,8 @@ Public API (used by server.py):
     unload_all() -> None
     loaded_model_ids() -> list[str]
     list_voices(model: dict) -> (list[voice dict], default voice id | None)
+    capabilities(model, voice, language) -> dict    # settings schema, samples
+    validate_params(model, params, voice, language) -> dict   # raises ParamError
     is_supported_engine(name) -> bool
 
 `model` is the contract's Model object; only `id` and `engine` are required.
@@ -20,6 +22,7 @@ from collections import OrderedDict
 from typing import Any, Callable
 
 from .base import DEVICE_LOCK, Engine, STTEngine, TTSEngine, VoiceInfo, free_device_memory
+from ..params import ParamError
 
 log = logging.getLogger("voicebox.engines")
 
@@ -30,8 +33,9 @@ STT_ENGINES = ("whisper", "transformers-asr")
 ENGINE_NAMES = TTS_ENGINES + STT_ENGINES
 
 __all__ = [
-    "ENGINE_NAMES", "MAX_LOADED", "STT_ENGINES", "TTS_ENGINES", "Engine", "STTEngine", "TTSEngine",
-    "get_engine", "is_supported_engine", "list_voices", "loaded_model_ids", "unload", "unload_all",
+    "ENGINE_NAMES", "MAX_LOADED", "STT_ENGINES", "TTS_ENGINES", "Engine", "ParamError", "STTEngine",
+    "TTSEngine", "capabilities", "get_engine", "is_supported_engine", "list_voices", "loaded_model_ids",
+    "unload", "unload_all", "validate_params",
 ]
 
 
@@ -61,7 +65,9 @@ def is_supported_engine(name: str | None) -> bool:
 
 _cache: "OrderedDict[str, Engine]" = OrderedDict()
 _cache_lock = threading.Lock()
-_load_locks: dict[str, threading.Lock] = {}
+# Serialize cache misses so concurrent model loads cannot each reserve the same
+# cache slot and temporarily keep more than MAX_LOADED models in device memory.
+_load_lock = threading.Lock()
 
 
 def _evict_locked(keep: int) -> list[Engine]:
@@ -103,9 +109,8 @@ def get_engine(model: dict[str, Any]) -> Engine:
         if engine is not None and type(engine) is _engine_factory(name):
             _cache.move_to_end(model_id)
             return engine
-        load_lock = _load_locks.setdefault(model_id, threading.Lock())
 
-    with load_lock:  # one loader per model; other models can load concurrently
+    with _load_lock:
         with _cache_lock:
             engine = _cache.get(model_id)
             if engine is not None and type(engine) is _engine_factory(name):
@@ -118,19 +123,21 @@ def get_engine(model: dict[str, Any]) -> Engine:
 
         engine = _engine_factory(name)(model)
         log.info("loading %s (%s) on %s", model_id, name, engine.device)
-        with engine._lock, DEVICE_LOCK:
-            try:
-                engine.load()
-            except Exception as exc:
-                if engine.device == "cpu":
-                    raise
-                log.warning("loading %s on %s failed (%s); retrying on cpu", model_id, engine.device, exc)
+        try:
+            with engine._lock, DEVICE_LOCK:
                 try:
+                    engine.load()
+                except Exception as exc:
+                    if engine.device == "cpu":
+                        raise
+                    log.warning("loading %s on %s failed (%s); retrying on cpu", model_id, engine.device, exc)
                     engine.unload()
-                except Exception:  # noqa: BLE001
-                    pass
-                engine.device = "cpu"
-                engine.load()
+                    engine.device = "cpu"
+                    engine.load()
+        except Exception:
+            # Release partially loaded weights on both device and CPU failures.
+            _dispose([engine])
+            raise
 
         with _cache_lock:
             _cache[model_id] = engine
@@ -182,3 +189,49 @@ def list_voices(model: dict[str, Any]) -> tuple[list[VoiceInfo], str | None]:
 
         return bark_voices(), BARK_DEFAULT_VOICE
     return [], None
+
+
+# --------------------------------------------------------------------------- capabilities
+
+
+def _describer(name: str | None) -> Callable[..., dict[str, Any]]:
+    # The engine modules import only numpy at module level; torch stays unloaded.
+    if name == "kokoro":
+        from .kokoro_engine import capabilities as describe
+    elif name in ("vits", "speecht5", "bark", "transformers-tts"):
+        from . import transformers_tts as t
+
+        describe = {"vits": t.vits_capabilities, "speecht5": t.speecht5_capabilities,
+                    "bark": t.bark_capabilities, "transformers-tts": t.pipeline_capabilities}[name]
+    elif name in STT_ENGINES:
+        from . import whisper_engine as w
+
+        describe = w.whisper_capabilities if name == "whisper" else w.asr_capabilities
+    else:
+        raise ValueError(f"Unsupported engine: {name!r}")
+    return describe
+
+
+def capabilities(model: dict[str, Any], voice: str | None = None, language: str | None = None) -> dict[str, Any]:
+    """What a model's engine honours, resolved for a voice and language. Never loads weights."""
+    name = model.get("engine")
+    model_id = model["id"]
+    described = _describer(name)(model, voice=voice or None, language=language or None)
+    return {
+        "model_id": model_id,
+        "engine": name,
+        "task": model.get("task") or ("tts" if name in TTS_ENGINES else "stt"),
+        "parameters": described["parameters"],
+        "samples": described["samples"],
+    }
+
+
+def validate_params(model: dict[str, Any], params: Any, voice: str | None = None,
+                    language: str | None = None) -> dict[str, Any]:
+    """Validate request `params` against the model's schema; returns cleaned values."""
+    from ..params import validate
+
+    if params is None or params == {}:
+        return {}
+    schema = _describer(model.get("engine"))(model, voice=voice or None, language=language or None)["parameters"]
+    return validate(params, schema, model.get("name") or model.get("id") or "this model")

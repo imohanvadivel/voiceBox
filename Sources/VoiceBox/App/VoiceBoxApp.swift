@@ -64,11 +64,24 @@ struct VoiceBoxApp: App {
                 .environmentObject(recorder)
                 .environmentObject(history)
                 .task {
-                    if AppSettings.launchBackendOnStart { backend.startIfNeeded() }
+                    await backend.connectOnLaunch()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    let wasAwaitingApproval = backend.loginNeedsApproval
+                    backend.refreshLoginStatus()
+                    if wasAwaitingApproval, backend.startsAtLogin, !backend.loginNeedsApproval {
+                        Task { await backend.connectOnLaunch() }
+                    }
+                    // One-shot checks instead of background polling.
+                    backend.verifyConnection()
+                    appState.syncLoadedModels()
                 }
         }
-        .defaultSize(width: Theme.Layout.windowDefaultSize.width, height: Theme.Layout.windowDefaultSize.height)
-        .windowToolbarStyle(.unified)
+        // Fixed size: the window takes RootView's fixed frame and can't be resized.
+        .windowResizability(.contentSize)
+        // RootView draws its own title-bar row; WindowChromeConfigurator hides the title and
+        // keeps an empty compact toolbar so the traffic lights center in that 38pt row.
+        .windowToolbarStyle(.unifiedCompact(showsTitle: false))
         .commands { VoiceBoxCommands(app: appState, backend: backend, player: player) }
 
         Settings {
@@ -89,17 +102,19 @@ struct VoiceBoxCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {}
+        // The title bar's toolbar is empty, so there's nothing to show, hide or customize.
+        CommandGroup(replacing: .toolbar) {}
 
         CommandGroup(after: .newItem) {
             Button("Open Audio File…") {
-                app.selectedSection = .transcribe
+                app.selectedTask = .stt
                 post(.voiceBoxOpenAudioFile)
             }
             .keyboardShortcut("o")
         }
 
         CommandMenu("Audio") {
-            Button(app.selectedSection == .transcribe ? "Transcribe" : "Generate Speech") {
+            Button(app.selectedTask == .stt ? "Transcribe" : "Generate Speech") {
                 post(.voiceBoxPrimaryAction)
             }
             .keyboardShortcut(.return, modifiers: .command)
@@ -114,43 +129,45 @@ struct VoiceBoxCommands: Commands {
             .disabled(!player.hasAudio)
 
             Button("Record") {
-                app.selectedSection = .transcribe
+                app.selectedTask = .stt
                 post(.voiceBoxToggleRecording)
             }
             .keyboardShortcut("r")
         }
 
         CommandGroup(before: .sidebar) {
-            ForEach(SidebarSection.allCases) { section in
-                Button(section.title) { app.selectedSection = section }
-                    .keyboardShortcut(section.shortcut)
+            ForEach(WorkspaceTask.allCases) { task in
+                Button(task.title) { app.selectedTask = task }
+                    .keyboardShortcut(task.shortcut)
             }
+            Button("Browse Models…") { app.modelBrowserTask = app.selectedTask.modelTask }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .disabled(!app.isBackendReady)
             Divider()
         }
 
-        CommandMenu("Engine") {
-            Button("Start Engine") { backend.startIfNeeded() }
+        CommandMenu("Local LLM Service") {
+            Button("Start Service") { backend.startIfNeeded() }
                 .disabled(!backend.isInstalled || app.backendStatus.isReady || app.backendStatus.isBusy)
-            Button("Restart Engine") { Task { await backend.restart() } }
+            Button("Restart Service") { Task { await backend.restart() } }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled(!backend.isInstalled || app.backendStatus.isBusy)
-            Button("Stop Engine") { Task { await backend.stop() } }
+            Button("Stop Service") { Task { await backend.stop() } }
                 .disabled(!app.backendStatus.isReady)
             Divider()
             Button("Refresh Models") { Task { await app.refreshAll() } }
                 .disabled(!app.isBackendReady)
-            Button("Show Engine Log") { NSWorkspace.shared.open(backend.logFileURL) }
+            Button("Show Service Log") { NSWorkspace.shared.open(backend.logFileURL) }
             Button("Open Data Folder") { NSWorkspace.shared.open(AppPaths.appSupport) }
+            Button("Open Model Directory") { NSWorkspace.shared.open(AppPaths.hfCache) }
         }
     }
 
-    /// ⌘↩ only means something on Speak and Transcribe. Transcribe also uses it to stop a recording,
-    /// which works without the engine.
+    /// Speech to Text also uses ⌘↩ to stop a recording, which works without the service.
     private var primaryActionEnabled: Bool {
-        switch app.selectedSection {
-        case .speak: return app.isBackendReady
-        case .transcribe: return true
-        case .models, .history: return false
+        switch app.selectedTask {
+        case .tts: return app.isBackendReady
+        case .stt: return true
         }
     }
 

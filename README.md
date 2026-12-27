@@ -19,7 +19,7 @@ and downloads or removes them with a single click.
   one-click delete to reclaim disk space; a storage overview shows what each model uses.
 - **History** — every generation and transcription is saved with its audio, searchable and replayable.
 - **Native & minimal** — SwiftUI, SF Symbols, materials, keyboard-first:
-  ⌘↩ generate/transcribe · Space play/pause · ⌘R record · ⌘O open audio · ⌘1–⌘4 sections · ⇧⌘R restart engine.
+  ⌘↩ generate/transcribe · Space play/pause · ⌘R record · ⌘O open audio · ⌘1–⌘4 sections · ⇧⌘R restart service.
 - **Apple Silicon acceleration** — inference uses PyTorch's `mps` device, falling back to CPU per model
   when an operator isn't supported.
 
@@ -48,6 +48,24 @@ On first launch VoiceBox shows a setup screen that creates its Python environmen
 `~/Library/Application Support/VoiceBox/venv` (a few minutes; progress is streamed live). After that,
 open **Models**, download Kokoro (≈330 MB), and start speaking.
 
+To have the **Local LLM Service** ready before opening VoiceBox, enable **Settings → General →
+Start Local LLM Service at login** in the built `VoiceBox.app` (`make app`). macOS runs the bundled
+per-user LaunchAgent without opening a window. If macOS requests background permission, use the
+Login Items Settings button shown in VoiceBox. The service keeps running after the app quits;
+opening the app reconnects to it. Models still load on first use.
+
+**Stop Service** stops it without disabling login startup. **Start Service**, **Restart Service**,
+reopening VoiceBox, or the next login starts it again. Turning the login option
+off removes the agent and returns to starting/stopping the service with the app. Login startup is
+off by default; the unbundled `swift run` development build continues to use an app-owned process.
+
+Session teardown cancels pending conversion/waveform work, removes notification observers and
+closes networking and audio resources. Waveforms are computed in fixed-size buffers. Catalog,
+voice and metadata caches are bounded; the service intentionally retains up to two loaded models
+for reuse. Model downloads are limited to three concurrent workers. Run `make test-memory` for
+lifecycle and peak-memory regressions, or `VOICEBOX_CHECK_LEAKS=1 make test-memory` to add a native
+macOS leak scan of the disposable test executable.
+
 | Command             | What it does                                                          |
 | ------------------- | --------------------------------------------------------------------- |
 | `make build`        | Debug build of the Swift app (`swift build`)                          |
@@ -56,6 +74,8 @@ open **Models**, download Kokoro (≈330 MB), and start speaking.
 | `make run`          | Debug build + run against `./backend` (`scripts/run_dev.sh`)          |
 | `make dev-env`      | Create `.venv-dev` (Python 3.12) for backend development              |
 | `make test-backend` | Run the backend test suite (fast tests; no network)                   |
+| `make test-service` | Check app/background service transitions with isolated storage; no login registration |
+| `make test-memory` | Repeated session deallocation, cancellation, editor teardown and waveform peak-RSS checks |
 | `make clean`        | Remove `.build/`, `build/` and Python caches                          |
 
 ### Toolchain note (macOS 27 SDK)
@@ -94,6 +114,9 @@ directly without Xcode, set that `SDKROOT` yourself.
 - The app picks a free port (starting at 47860), launches
   `venv/bin/python -m voicebox_backend.server --port N`, waits for `VOICEBOX_READY port=N` and
   `GET /health`, then talks JSON over localhost. The server binds to `127.0.0.1` only.
+- With login startup enabled, macOS launches the bundled service on an OS-assigned port instead.
+  `service.json` records the port and instance identity, verified against `/health` before connecting.
+  A process-lifetime file lock prevents the login agent and app from running duplicate services.
 - The backend sources live in `VoiceBox.app/Contents/Resources/backend` (or `./backend` in
   development; override with `VOICEBOX_BACKEND_DIR`). The Python environment is created at first launch,
   not bundled, which keeps the app at a few MB.

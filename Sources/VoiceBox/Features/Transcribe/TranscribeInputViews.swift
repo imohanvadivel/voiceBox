@@ -2,84 +2,85 @@ import SwiftUI
 
 // MARK: - Empty input: record or drop
 
-/// Two side-by-side choices shown when there's no input yet: a big record button and a file drop zone.
+/// Two compact panes side by side when there's no input yet: record from the microphone, or drop /
+/// choose an audio file, with a hairline between them. While a file is being prepared, recording is
+/// unavailable.
 struct TranscribeInputChooser: View {
     let isPreparing: Bool
     let isDropTargeted: Bool
     let onRecord: () -> Void
     let onOpen: () -> Void
 
+    private static let iconSize: CGFloat = 34
+
     var body: some View {
-        HStack(spacing: Theme.Spacing.lg) {
+        HStack(spacing: 0) {
             recordPanel
+            Hairline(axis: .vertical)
             dropPanel
         }
-        .frame(height: 220)
     }
 
     private var recordPanel: some View {
-        VStack(spacing: Theme.Spacing.md) {
-            Spacer(minLength: 0)
-            RecordButton(isRecording: false, size: 76, action: onRecord)
-            VStack(spacing: 2) {
-                Text("Record").font(Theme.Typography.headline)
+        VStack(spacing: Theme.Spacing.sm) {
+            RecordButton(isRecording: false, size: Self.iconSize, action: onRecord)
+                .disabled(isPreparing)
+            VStack(spacing: 1) {
+                Text("Record").font(Theme.Dense.uiMedium).foregroundStyle(Theme.Surface.textPrimary)
                 Text("Speak into your microphone")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(Theme.Dense.small).foregroundStyle(Theme.Surface.textSecondary)
             }
-            .multilineTextAlignment(.center)
             ShortcutHint(keys: "⌘R")
-            Spacer(minLength: 0)
         }
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, Theme.Spacing.md)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(panelBackground(highlighted: false))
+        .background(Theme.Surface.canvas)
+        .opacity(isPreparing ? 0.5 : 1)
+        .help(isPreparing ? "Wait for the audio file to finish opening" : "Record from your microphone")
     }
 
     private var dropPanel: some View {
-        VStack(spacing: Theme.Spacing.md) {
-            Spacer(minLength: 0)
+        VStack(spacing: Theme.Spacing.sm) {
             if isPreparing {
-                ProgressView().controlSize(.large)
-                    .frame(height: 76)
-                Text("Preparing audio…").font(Theme.Typography.headline)
-                Text("Converting to 16 kHz mono").font(.callout).foregroundStyle(.secondary)
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(height: Self.iconSize)
+                VStack(spacing: 1) {
+                    Text("Opening audio…").font(Theme.Dense.uiMedium).foregroundStyle(Theme.Surface.textPrimary)
+                    Text("Getting it ready to transcribe")
+                        .font(Theme.Dense.small).foregroundStyle(Theme.Surface.textSecondary)
+                }
             } else {
                 Image(systemName: isDropTargeted ? "arrow.down.doc.fill" : "waveform.badge.plus")
-                    .font(.system(size: 40, weight: .light))
+                    .font(.system(size: 22, weight: .light))
                     .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(isDropTargeted ? Color.accentColor : .secondary)
-                    .frame(height: 76)
+                    .foregroundStyle(isDropTargeted ? Color.accentColor : Theme.Surface.textSecondary)
+                    .frame(height: Self.iconSize)
                     .contentTransition(.symbolEffect(.replace))
-                VStack(spacing: 2) {
+                VStack(spacing: 1) {
                     Text(isDropTargeted ? "Release to add" : "Drop an audio file")
-                        .font(Theme.Typography.headline)
+                        .font(Theme.Dense.uiMedium).foregroundStyle(Theme.Surface.textPrimary)
                     Text(TranscribeAudioConverter.supportedSummary)
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(Theme.Dense.small).foregroundStyle(Theme.Surface.textSecondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
-                .multilineTextAlignment(.center)
                 Button("Choose File…", action: onOpen)
-                    .buttonStyle(.secondary)
+                    .buttonStyle(.compact)
                     .help("Open an audio file (⌘O)")
             }
-            Spacer(minLength: 0)
         }
+        .multilineTextAlignment(.center)
         .padding(.horizontal, Theme.Spacing.md)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(panelBackground(highlighted: isDropTargeted, dashed: true))
+        .background(isDropTargeted ? Color.accentColor.opacity(0.08) : Theme.Surface.canvas)
+        .overlay {
+            if isDropTargeted {
+                Rectangle().strokeBorder(Color.accentColor, lineWidth: 1).allowsHitTesting(false)
+            }
+        }
         .animation(Theme.Animation.quick, value: isDropTargeted)
-    }
-
-    private func panelBackground(highlighted: Bool, dashed: Bool = false) -> some View {
-        RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
-            .fill(highlighted ? Color.accentColor.opacity(0.08) : Color.clear)
-            .background(
-                RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
-                    .fill(.background.secondary)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
-                    .strokeBorder(highlighted ? Color.accentColor : Theme.Colors.subtleStroke,
-                                  style: StrokeStyle(lineWidth: highlighted ? 2 : 1, dash: dashed && !highlighted ? [6, 4] : []))
-            )
     }
 }
 
@@ -91,47 +92,42 @@ struct RecordingPanel: View {
     let onCancel: () -> Void
 
     var body: some View {
-        VStack(spacing: Theme.Spacing.lg) {
+        VStack(spacing: Theme.Spacing.sm) {
             HStack(spacing: Theme.Spacing.sm) {
-                Circle().fill(Theme.Colors.danger).frame(width: 8, height: 8)
+                Circle().fill(Theme.Colors.danger).frame(width: 7, height: 7)
                     .modifier(BlinkModifier())
                 Text("Recording")
-                    .font(.callout.weight(.semibold))
+                    .font(Theme.Dense.uiMedium)
                     .foregroundStyle(Theme.Colors.danger)
                 Spacer()
                 Text(Self.timer(recorder.elapsed))
-                    .font(.system(size: 28, weight: .medium, design: .rounded).monospacedDigit())
+                    .font(.system(size: 17, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Theme.Surface.textPrimary)
                     .contentTransition(.numericText())
                     .accessibilityLabel("Elapsed \(Format.duration(recorder.elapsed))")
             }
 
             LiveLevelView(levels: paddedLevels, color: Theme.Colors.danger)
-                .frame(height: 64)
+                .frame(height: 30)
                 .accessibilityHidden(true)
 
-            HStack(spacing: Theme.Spacing.lg) {
+            HStack(spacing: Theme.Spacing.md) {
                 Button("Discard", role: .destructive, action: onCancel)
-                    .buttonStyle(.secondary)
+                    .buttonStyle(.compactDestructive)
                     .keyboardShortcut(.escape, modifiers: [])
                     .help("Stop and discard the recording (Esc)")
                 Spacer()
-                RecordButton(isRecording: true, size: 64, level: recorder.level, action: onStop)
+                RecordButton(isRecording: true, size: 30, level: recorder.level, action: onStop)
                 Spacer()
                 ShortcutHint(keys: "⌘R to stop")
-                    .frame(minWidth: 80, alignment: .trailing)
+                    .frame(minWidth: 70, alignment: .trailing)
             }
         }
-        .padding(Theme.Spacing.xl)
-        .frame(maxWidth: .infinity)
-        .frame(minHeight: 220)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
-                .fill(.background.secondary)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
-                .strokeBorder(Theme.Colors.danger.opacity(0.35))
-        )
+        .padding(.horizontal, Theme.Spacing.lg)
+        .padding(.vertical, Theme.Spacing.md)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.Colors.danger.opacity(0.04))
+        .background(Theme.Surface.canvas)
     }
 
     /// Right-align live levels so the waveform scrolls in from the right.
@@ -161,56 +157,62 @@ struct InputAudioCard: View {
     private var isCurrent: Bool { player.isCurrent(input.url) }
 
     var body: some View {
-        Card(padding: Theme.Spacing.md) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
-                HStack(spacing: Theme.Spacing.sm) {
-                    Image(systemName: input.kind == .recording ? "mic.fill" : "doc.richtext")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(Theme.Colors.stt)
-                        .frame(width: 28, height: 28)
-                        .background(Circle().fill(Theme.Colors.stt.opacity(0.12)))
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(input.displayName)
-                            .font(.callout.weight(.semibold))
-                            .lineLimit(1).truncationMode(.middle)
-                            .help(input.displayName)
-                        Text(subtitle).font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: Theme.Spacing.sm)
-                    Menu {
-                        Button("Choose Another File…", systemImage: "folder", action: onReplace)
-                        Button("Record Again", systemImage: "mic", action: onRecordAgain)
-                        Divider()
-                        Button("Remove", systemImage: "trash", role: .destructive, action: onClear)
-                    } label: {
-                        Image(systemName: "ellipsis.circle").imageScale(.large)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .disabled(isBusy)
-                    .help("Replace or remove this audio")
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            HStack(spacing: Theme.Spacing.sm) {
+                Image(systemName: input.kind == .recording ? "mic.fill" : "doc.richtext")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                Text(input.displayName)
+                    .font(Theme.Dense.uiMedium)
+                    .foregroundStyle(Theme.Surface.textPrimary)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(input.displayName)
+                Text(subtitle)
+                    .font(Theme.Dense.small)
+                    .foregroundStyle(Theme.Surface.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: Theme.Spacing.sm)
+                Menu {
+                    Button("Choose Another File…", systemImage: "folder", action: onReplace)
+                    Button("Record Again", systemImage: "mic", action: onRecordAgain)
+                    Divider()
+                    Button("Remove", systemImage: "trash", role: .destructive, action: onClear)
+                } label: {
+                    Image(systemName: "ellipsis")
                 }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .disabled(isBusy)
+                .help("Replace or remove this audio")
+                .accessibilityLabel("Audio actions")
+            }
 
-                HStack(spacing: Theme.Spacing.md) {
-                    PlayPauseButton(isPlaying: isCurrent && player.isPlaying, size: 32) {
-                        player.toggle(input.url)
-                    }
+            HStack(spacing: Theme.Spacing.md) {
+                PlayPauseButton(isPlaying: isCurrent && player.isPlaying, size: 26) {
+                    player.toggle(input.url)
+                }
+                // Only the waveform and time redraw as playback moves.
+                PlaybackPositionReader(clock: player.clock) { time in
                     WaveformView(samples: samples,
-                                 progress: isCurrent ? player.progress : 0,
-                                 activeColor: Theme.Colors.stt,
-                                 barWidth: 2.5, spacing: 1.5) { fraction in
+                                 progress: isCurrent && total > 0 ? time / total : 0,
+                                 activeColor: Color.accentColor,
+                                 barWidth: 2, spacing: 1.5) { fraction in
                         if !isCurrent { player.load(input.url) }
                         player.seek(toProgress: fraction)
                     }
-                    .frame(height: 36)
-                    Text(timeLabel)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    .frame(height: 40)
+                    Text("\(Format.duration(isCurrent ? time : 0)) / \(Format.duration(total))")
+                        .font(Theme.Dense.digits)
+                        .foregroundStyle(Theme.Surface.textSecondary)
                         .frame(minWidth: 72, alignment: .trailing)
                 }
             }
         }
+        .padding(.horizontal, Theme.Spacing.lg)
+        .padding(.vertical, Theme.Spacing.md)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.Surface.canvas)
     }
 
     private var subtitle: String {
@@ -219,11 +221,7 @@ struct InputAudioCard: View {
         return parts.joined(separator: " · ")
     }
 
-    private var timeLabel: String {
-        let total = isCurrent && player.duration > 0 ? player.duration : (input.duration ?? 0)
-        let current = isCurrent ? player.currentTime : 0
-        return "\(Format.duration(current)) / \(Format.duration(total))"
-    }
+    private var total: TimeInterval { isCurrent && player.duration > 0 ? player.duration : (input.duration ?? 0) }
 }
 
 // MARK: - Small pieces
@@ -235,6 +233,7 @@ struct RecordButton: View {
     var level: Float = 0
     let action: () -> Void
     @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
         Button(action: action) {
@@ -249,7 +248,7 @@ struct RecordButton: View {
                 Circle()
                     .fill(Theme.Colors.danger.gradient)
                     .frame(width: size, height: size)
-                    .shadow(color: Theme.Colors.danger.opacity(hovering ? 0.45 : 0.25), radius: hovering ? 10 : 6, y: 2)
+                    .shadow(color: Theme.Colors.danger.opacity(hovering && isEnabled ? 0.3 : 0), radius: hovering && isEnabled ? 5 : 0, y: 1)
                 Group {
                     if isRecording {
                         RoundedRectangle(cornerRadius: size * 0.08, style: .continuous)
@@ -263,7 +262,7 @@ struct RecordButton: View {
                 }
                 .transition(.scale.combined(with: .opacity))
             }
-            .scaleEffect(hovering ? 1.04 : 1)
+            .scaleEffect(hovering && isEnabled ? 1.04 : 1)
             .animation(Theme.Animation.quick, value: hovering)
             .contentShape(Circle())
         }
@@ -278,11 +277,11 @@ struct ShortcutHint: View {
     let keys: String
     var body: some View {
         Text(keys)
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.tertiary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Capsule().fill(Theme.Colors.subtleFill))
+            .font(Theme.Dense.small)
+            .foregroundStyle(Theme.Surface.textTertiary)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(RoundedRectangle(cornerRadius: Theme.Radius.xs, style: .continuous).fill(Theme.Surface.selection.opacity(0.6)))
     }
 }
 

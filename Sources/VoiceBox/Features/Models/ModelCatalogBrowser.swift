@@ -1,8 +1,10 @@
 import Foundation
 
-/// State for the "Browse Hugging Face" section: query, sort, filter, debounced search and results.
+/// State for the model browser sheet: query, sort, debounced server-side search and an
+/// infinitely scrolling result list fetched page by page with the service's catalog cursor.
 ///
-/// A single shared instance is used so the search text and results survive switching sidebar sections.
+/// A single shared instance keeps the search text and loaded pages across closing and reopening
+/// the sheet.
 @MainActor
 final class ModelCatalogBrowser: ObservableObject {
     static let shared = ModelCatalogBrowser()
@@ -19,22 +21,6 @@ final class ModelCatalogBrowser: ObservableObject {
             case .trending: return "Trending"
             }
         }
-
-        var shortTitle: String {
-            switch self {
-            case .downloads: return "Downloads"
-            case .likes: return "Likes"
-            case .trending: return "Trending"
-            }
-        }
-
-        var symbol: String {
-            switch self {
-            case .downloads: return "arrow.down.circle"
-            case .likes: return "heart"
-            case .trending: return "flame"
-            }
-        }
     }
 
     struct Query: Hashable {
@@ -42,11 +28,11 @@ final class ModelCatalogBrowser: ObservableObject {
         var search: String
         var sort: Sort
         var supportedOnly: Bool
-        var limit: Int
     }
 
-    static let pageSize = 50
-    static let maxLimit = 200
+    static let pageSize = 40
+    /// Start fetching the next page when a row this close to the end appears.
+    static let prefetchDistance = 8
     private static let debounceNanoseconds: UInt64 = 350_000_000
     private static let cacheLifetime: TimeInterval = 5 * 60
 
@@ -57,45 +43,60 @@ final class ModelCatalogBrowser: ObservableObject {
 
     // MARK: Outputs
     @Published private(set) var results: [ModelInfo] = []
+    /// First page in flight (rows of the previous query stay visible meanwhile).
     @Published private(set) var isLoading = false
+    /// A further page is in flight.
+    @Published private(set) var isLoadingMore = false
     @Published private(set) var isOffline = false
+    /// First-page failure.
     @Published private(set) var errorMessage: String?
+    /// Next-page failure; the list stays and offers a retry row.
+    @Published private(set) var loadMoreError: String?
     /// Query whose results are currently shown.
     @Published private(set) var shownQuery: Query?
+    /// Cursor of the next page; nil when everything was loaded.
+    @Published private(set) var nextCursor: String?
 
-    private var limit = pageSize
     private var requestedQuery: Query?
-    private var cache: [Query: (result: CatalogResult, date: Date)] = [:]
+    /// Loaded pages per query, so switching tasks back and forth doesn't refetch.
+    private var cache = BoundedCache<Query, Snapshot>(capacity: 16)
     private var inFlight: Task<Void, Never>?
 
-    private init() {}
+    private struct Snapshot {
+        var results: [ModelInfo]
+        var nextCursor: String?
+        var offline: Bool
+        var date: Date
+    }
+
+    init() {}
+
+    deinit { inFlight?.cancel() }
 
     var trimmedSearch: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    /// True when another page could be fetched for the shown query.
-    var canLoadMore: Bool {
-        guard let q = shownQuery, !isOffline, !isLoading else { return false }
-        return results.count >= q.limit && q.limit < Self.maxLimit
-    }
+    /// True when another page exists for the shown query.
+    var hasMore: Bool { nextCursor != nil && !isOffline }
 
-    /// Fetches the catalog for the current inputs. Cheap to call repeatedly: identical queries are ignored.
+    /// Fetches the first page for the current inputs. Cheap to call repeatedly: an identical query is ignored.
     /// - Parameters:
     ///   - debounce: wait briefly before fetching (used while typing).
-    ///   - resetPaging: start again from the first page.
     ///   - force: bypass the local cache and the "same query" check.
-    func reload(task: ModelTask, app: AppState, debounce: Bool = false, resetPaging: Bool = true, force: Bool = false) {
+    func reload(task: ModelTask, app: AppState, debounce: Bool = false, force: Bool = false) {
         guard app.isBackendReady else { return }
-        if resetPaging { limit = Self.pageSize }
-        let query = Query(task: task, search: trimmedSearch, sort: sort, supportedOnly: supportedOnly, limit: limit)
+        let query = Query(task: task, search: trimmedSearch, sort: sort, supportedOnly: supportedOnly)
 
         if force { cache.removeAll() }
         if !force, query == requestedQuery, errorMessage == nil { return }
 
+        // A new query: drop any stale request, including a pending next page.
         inFlight?.cancel()
         requestedQuery = query
+        isLoadingMore = false
+        loadMoreError = nil
 
         if let cached = cache[query], Date().timeIntervalSince(cached.date) < Self.cacheLifetime {
-            apply(cached.result, for: query, app: app)
+            show(cached, for: query)
             return
         }
 
@@ -108,36 +109,79 @@ final class ModelCatalogBrowser: ObservableObject {
                 if Task.isCancelled { return }
             }
             do {
-                let result = try await api.catalog(task: query.task,
-                                                   search: query.search.isEmpty ? nil : query.search,
-                                                   limit: query.limit,
-                                                   supportedOnly: query.supportedOnly,
-                                                   sort: query.sort.rawValue)
-                guard let self, !Task.isCancelled else { return }
-                if !result.offline { self.cache[query] = (result, Date()) }
-                self.apply(result, for: query, app: app)
+                let page = try await Self.fetch(api: api, query: query, cursor: nil)
+                guard let self, !Task.isCancelled, self.requestedQuery == query else { return }
+                app.remember(page.models)
+                let snapshot = Snapshot(results: Self.unique(page.models), nextCursor: page.nextCursor,
+                                        offline: page.offline, date: Date())
+                if !page.offline { self.cache[query] = snapshot }
+                self.show(snapshot, for: query)
             } catch {
-                guard let self, !Task.isCancelled, !(error is CancellationError) else { return }
+                guard let self, !Task.isCancelled, !(error is CancellationError), self.requestedQuery == query else { return }
                 self.isLoading = false
                 self.errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
         }
     }
 
-    func loadMore(task: ModelTask, app: AppState) {
-        guard canLoadMore else { return }
-        limit = min(limit + Self.pageSize, Self.maxLimit)
-        reload(task: task, app: app, resetPaging: false)
+    /// Call from each row's `onAppear`: prefetches the next page a few rows before the end.
+    func rowAppeared(_ model: ModelInfo, app: AppState) {
+        guard hasMore, loadMoreError == nil else { return }
+        let tail = results.suffix(Self.prefetchDistance)
+        if tail.contains(where: { $0.id == model.id }) { loadMore(app: app) }
+    }
+
+    /// Fetches the next page of the shown query.
+    func loadMore(app: AppState) {
+        guard app.isBackendReady, let query = shownQuery, query == requestedQuery,
+              let cursor = nextCursor, !isLoadingMore, !isLoading else { return }
+        isLoadingMore = true
+        loadMoreError = nil
+        let api = app.api
+        inFlight = Task { [weak self] in
+            do {
+                let page = try await Self.fetch(api: api, query: query, cursor: cursor)
+                guard let self, !Task.isCancelled, self.shownQuery == query, self.nextCursor == cursor else { return }
+                self.isLoadingMore = false
+                if page.offline {
+                    self.loadMoreError = "Can't reach Hugging Face right now."
+                    return
+                }
+                app.remember(page.models)
+                let known = Set(self.results.map(\.id))
+                self.results += Self.unique(page.models).filter { !known.contains($0.id) }
+                self.nextCursor = page.nextCursor
+                self.cache[query] = Snapshot(results: self.results, nextCursor: self.nextCursor, offline: false, date: Date())
+            } catch {
+                guard let self, !Task.isCancelled, !(error is CancellationError), self.shownQuery == query else { return }
+                self.isLoadingMore = false
+                self.loadMoreError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+        }
     }
 
     func clearSearch() {
         search = ""
     }
 
-    private func apply(_ result: CatalogResult, for query: Query, app: AppState) {
-        app.remember(result.models)
-        results = result.models
-        isOffline = result.offline
+    private static func fetch(api: APIClient, query: Query, cursor: String?) async throws -> CatalogResult {
+        try await api.catalog(task: query.task,
+                              search: query.search.isEmpty ? nil : query.search,
+                              limit: pageSize,
+                              supportedOnly: query.supportedOnly,
+                              sort: query.sort.rawValue,
+                              cursor: cursor)
+    }
+
+    private static func unique(_ models: [ModelInfo]) -> [ModelInfo] {
+        var seen = Set<String>()
+        return models.filter { seen.insert($0.id).inserted }
+    }
+
+    private func show(_ snapshot: Snapshot, for query: Query) {
+        results = snapshot.results
+        nextCursor = snapshot.nextCursor
+        isOffline = snapshot.offline
         shownQuery = query
         isLoading = false
         errorMessage = nil

@@ -26,8 +26,11 @@ final class APIClient: @unchecked Sendable {
         config.timeoutIntervalForResource = 3600
         config.waitsForConnectivity = false
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
         session = URLSession(configuration: config)
     }
+
+    deinit { session.invalidateAndCancel() }
 
     var baseURL: URL? {
         get { lock.lock(); defer { lock.unlock() }; return _baseURL }
@@ -54,7 +57,8 @@ final class APIClient: @unchecked Sendable {
                  search: String? = nil,
                  limit: Int = 50,
                  supportedOnly: Bool = false,
-                 sort: String = "downloads") async throws -> CatalogResult {
+                 sort: String = "downloads",
+                 cursor: String? = nil) async throws -> CatalogResult {
         var query = [
             URLQueryItem(name: "task", value: task.rawValue),
             URLQueryItem(name: "limit", value: String(limit)),
@@ -64,12 +68,21 @@ final class APIClient: @unchecked Sendable {
         if let search, !search.trimmingCharacters(in: .whitespaces).isEmpty {
             query.append(URLQueryItem(name: "search", value: search))
         }
+        if let cursor { query.append(URLQueryItem(name: "cursor", value: cursor)) }
         let r: ModelsResponse = try await get("models/catalog", query: query, timeout: 30)
-        return CatalogResult(models: r.models, offline: r.offline ?? false)
+        return CatalogResult(models: r.models, offline: r.offline ?? false, nextCursor: r.nextCursor)
     }
 
     func voices(modelID: String) async throws -> VoicesResponse {
         try await get("models/\(modelID)/voices")
+    }
+
+    /// Settings, input markup, samples and tips for a model, resolved for a voice and language.
+    func getCapabilities(modelID: String, voice: String? = nil, language: String? = nil) async throws -> ModelCapabilities {
+        var query: [URLQueryItem] = []
+        if let voice, !voice.isEmpty { query.append(URLQueryItem(name: "voice", value: voice)) }
+        if let language, !language.isEmpty { query.append(URLQueryItem(name: "language", value: language)) }
+        return try await get("models/\(modelID)/capabilities", query: query, timeout: 20)
     }
 
     func startDownload(modelID: String) async throws -> DownloadJob {
@@ -101,6 +114,18 @@ final class APIClient: @unchecked Sendable {
         try await get("storage")
     }
 
+    /// Loads a downloaded model into memory (may take a while on first use).
+    @discardableResult
+    func load(modelID: String) async throws -> LoadModelResponse {
+        try await send("models/\(modelID)/load", method: "POST")
+    }
+
+    /// Model ids currently held in memory by the service.
+    func loadedModels() async throws -> [String] {
+        let r: LoadedModelsResponse = try await get("models/loaded", timeout: 10)
+        return r.models
+    }
+
     @discardableResult
     func unload(modelID: String) async throws -> Bool {
         let r: UnloadResponse = try await send("models/\(modelID)/unload", method: "POST")
@@ -117,6 +142,7 @@ final class APIClient: @unchecked Sendable {
                     voice: String? = nil,
                     speed: Double = 1.0,
                     language: String? = nil,
+                    params: [String: ParamValue]? = nil,
                     destination: URL? = nil) async throws -> TTSResult {
         struct Body: Encodable {
             let modelId: String
@@ -124,8 +150,17 @@ final class APIClient: @unchecked Sendable {
             let voice: String?
             let speed: Double
             let language: String?
+            /// Extra model settings; omitted when empty so older services keep working.
+            let params: [String: ParamValue]?
+
+            private enum CodingKeys: String, CodingKey {
+                case modelId = "model_id", text, voice, speed, language, params
+            }
         }
-        let body = try encoder.encode(Body(modelId: modelID, text: text, voice: voice, speed: speed, language: language))
+        // A plain encoder: the snake-case strategy would also rewrite the keys inside `params`.
+        let body = try JSONEncoder().encode(Body(modelId: modelID, text: text, voice: voice, speed: speed,
+                                                 language: language,
+                                                 params: params?.isEmpty == false ? params : nil))
         let (data, response) = try await rawRequest(path: "tts", method: "POST", body: body,
                                                     contentType: "application/json")
         let url = destination ?? AppPaths.history.appendingPathComponent("\(UUID().uuidString).wav")
@@ -148,33 +183,62 @@ final class APIClient: @unchecked Sendable {
                     modelID: String,
                     language: String? = nil,
                     timestamps: Bool = false,
-                    task: TranscriptionTask = .transcribe) async throws -> TranscriptionResult {
+                    task: TranscriptionTask = .transcribe,
+                    params: [String: ParamValue]? = nil) async throws -> TranscriptionResult {
         let boundary = "VoiceBox-\(UUID().uuidString)"
-        var body = Data()
+        var head = Data()
         func field(_ name: String, _ value: String) {
-            body.append("--\(boundary)\r\n".data(using: .utf8)!)
-            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
-            body.append("\(value)\r\n".data(using: .utf8)!)
+            head.append("--\(boundary)\r\n".data(using: .utf8)!)
+            head.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+            head.append("\(value)\r\n".data(using: .utf8)!)
         }
         field("model_id", modelID)
         if let language, !language.isEmpty { field("language", language) }
         field("timestamps", timestamps ? "true" : "false")
         field("task", task.rawValue)
-
-        let fileData: Data
-        do { fileData = try Data(contentsOf: fileURL) } catch {
-            throw APIError.transport("Couldn't read audio file: \(error.localizedDescription)")
+        if let params, !params.isEmpty {
+            // A JSON object in one form field; plain encoder so setting ids stay verbatim.
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let json = try? encoder.encode(params), let string = String(data: json, encoding: .utf8) {
+                field("params", string)
+            }
         }
         let filename = fileURL.lastPathComponent.replacingOccurrences(of: "\"", with: "")
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: \(Self.mimeType(for: fileURL))\r\n\r\n".data(using: .utf8)!)
-        body.append(fileData)
-        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+        head.append("--\(boundary)\r\n".data(using: .utf8)!)
+        head.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
+        head.append("Content-Type: \(Self.mimeType(for: fileURL))\r\n\r\n".data(using: .utf8)!)
+        let tail = "\r\n--\(boundary)--\r\n".data(using: .utf8)!
 
-        let (data, _) = try await rawRequest(path: "stt", method: "POST", body: body,
+        // Stream the audio through a temporary multipart file instead of holding it in memory.
+        let bodyURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VoiceBox-upload-\(UUID().uuidString).multipart")
+        defer { try? FileManager.default.removeItem(at: bodyURL) }
+        do {
+            try Self.writeMultipart(to: bodyURL, head: head, file: fileURL, tail: tail)
+        } catch {
+            throw APIError.transport("Couldn't read audio file: \(error.localizedDescription)")
+        }
+
+        let (data, _) = try await rawRequest(path: "stt", method: "POST", uploadFile: bodyURL,
                                              contentType: "multipart/form-data; boundary=\(boundary)")
         return try decode(TranscriptionResult.self, from: data)
+    }
+
+    /// Writes `head`, the contents of `file` (copied in 1 MB chunks) and `tail` to `url`.
+    private static func writeMultipart(to url: URL, head: Data, file: URL, tail: Data) throws {
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let output = try FileHandle(forWritingTo: url)
+        defer { try? output.close() }
+        let input = try FileHandle(forReadingFrom: file)
+        defer { try? input.close() }
+        try output.write(contentsOf: head)
+        while let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty {
+            try output.write(contentsOf: chunk)
+        }
+        try output.write(contentsOf: tail)
     }
 
     // MARK: - Plumbing
@@ -218,11 +282,12 @@ final class APIClient: @unchecked Sendable {
                             method: String,
                             query: [URLQueryItem] = [],
                             body: Data? = nil,
+                            uploadFile: URL? = nil,
                             contentType: String? = nil,
                             timeout: TimeInterval? = nil) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: try makeURL(path: path, query: query))
         request.httpMethod = method
-        request.httpBody = body
+        if uploadFile == nil { request.httpBody = body }
         if let contentType { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let timeout { request.timeoutInterval = timeout }
@@ -230,7 +295,11 @@ final class APIClient: @unchecked Sendable {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            if let uploadFile {
+                (data, response) = try await session.upload(for: request, fromFile: uploadFile)
+            } else {
+                (data, response) = try await session.data(for: request)
+            }
         } catch let error as URLError where error.code == .cannotConnectToHost || error.code == .networkConnectionLost {
             throw APIError.backendUnavailable
         } catch let error as URLError where error.code == .cancelled {

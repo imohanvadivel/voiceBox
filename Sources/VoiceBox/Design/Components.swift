@@ -43,110 +43,19 @@ enum Format {
         }
     }
 
-    static func relativeDate(_ date: Date) -> String {
-        let f = RelativeDateTimeFormatter()
-        f.unitsStyle = .short
-        return f.localizedString(for: date, relativeTo: Date())
-    }
 }
 
 /// Free-function alias for byte formatting.
 func formatBytes(_ value: Int64?) -> String { Format.bytes(value) }
 
-// MARK: - Buttons
-
-/// Prominent filled button. Usage: `Button("Generate") {}.buttonStyle(PrimaryButtonStyle())`
-struct PrimaryButtonStyle: ButtonStyle {
-    var isLoading: Bool = false
-    var tint: Color = .accentColor
-    @Environment(\.isEnabled) private var isEnabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: Theme.Spacing.sm) {
-            if isLoading {
-                ProgressView().controlSize(.small).tint(.white)
-            }
-            configuration.label
-        }
-        .font(.system(.body, weight: .semibold))
-        .foregroundStyle(.white)
-        .padding(.horizontal, Theme.Spacing.lg)
-        .padding(.vertical, Theme.Spacing.sm)
-        .frame(minHeight: 32)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
-                .fill(tint.opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1) : 0.4))
-        )
-        .scaleEffect(configuration.isPressed ? 0.98 : 1)
-        .animation(Theme.Animation.quick, value: configuration.isPressed)
-        .contentShape(Rectangle())
-    }
-}
-
-/// Subtle tinted secondary button.
-struct SecondaryButtonStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(.body, weight: .medium))
-            .padding(.horizontal, Theme.Spacing.md)
-            .padding(.vertical, Theme.Spacing.xs + 2)
-            .frame(minHeight: 28)
-            .background(
-                RoundedRectangle(cornerRadius: Theme.Radius.sm + 2, style: .continuous)
-                    .fill(Color.primary.opacity(configuration.isPressed ? 0.12 : 0.06))
-            )
-            .opacity(isEnabled ? 1 : 0.5)
-            .contentShape(Rectangle())
-    }
-}
-
-extension ButtonStyle where Self == PrimaryButtonStyle {
-    static var primary: PrimaryButtonStyle { PrimaryButtonStyle() }
-    static func primary(isLoading: Bool, tint: Color = .accentColor) -> PrimaryButtonStyle {
-        PrimaryButtonStyle(isLoading: isLoading, tint: tint)
-    }
-}
-
-extension ButtonStyle where Self == SecondaryButtonStyle {
-    static var secondary: SecondaryButtonStyle { SecondaryButtonStyle() }
-}
-
-/// Primary button convenience view.
-struct PrimaryButton: View {
-    let title: String
-    var systemImage: String?
-    var isLoading: Bool = false
-    let action: () -> Void
-
-    init(_ title: String, systemImage: String? = nil, isLoading: Bool = false, action: @escaping () -> Void) {
-        self.title = title
-        self.systemImage = systemImage
-        self.isLoading = isLoading
-        self.action = action
-    }
-
-    var body: some View {
-        Button(action: action) {
-            if let systemImage, !isLoading {
-                Label(title, systemImage: systemImage)
-            } else {
-                Text(title)
-            }
-        }
-        .buttonStyle(PrimaryButtonStyle(isLoading: isLoading))
-    }
-}
-
 // MARK: - Containers
 
-/// Rounded material card.
-struct Card<Content: View>: View {
-    var padding: CGFloat = Theme.Spacing.lg
+/// Bordered pane for grouped content in the dense look: chrome fill, 1px hairline, small radius.
+struct DensePanel<Content: View>: View {
+    var padding: CGFloat = Theme.Spacing.md
     @ViewBuilder var content: () -> Content
 
-    init(padding: CGFloat = Theme.Spacing.lg, @ViewBuilder content: @escaping () -> Content) {
+    init(padding: CGFloat = Theme.Spacing.md, @ViewBuilder content: @escaping () -> Content) {
         self.padding = padding
         self.content = content
     }
@@ -156,88 +65,13 @@ struct Card<Content: View>: View {
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
-                    .fill(.background.secondary)
+                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
+                    .fill(Theme.Surface.chrome)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
-                    .strokeBorder(Theme.Colors.subtleStroke)
+                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
+                    .strokeBorder(Theme.Surface.hairline)
             )
-    }
-}
-
-extension View {
-    /// Applies the Card look to any view.
-    func cardStyle(padding: CGFloat = Theme.Spacing.lg) -> some View {
-        Card(padding: padding) { self }
-    }
-}
-
-/// Section header with optional trailing accessory.
-struct SectionHeader<Accessory: View>: View {
-    let title: String
-    var subtitle: String?
-    @ViewBuilder var accessory: () -> Accessory
-
-    init(_ title: String, subtitle: String? = nil, @ViewBuilder accessory: @escaping () -> Accessory = { EmptyView() }) {
-        self.title = title
-        self.subtitle = subtitle
-        self.accessory = accessory
-    }
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(Theme.Typography.headline)
-                if let subtitle {
-                    Text(subtitle).font(.callout).foregroundStyle(.secondary)
-                }
-            }
-            Spacer()
-            accessory()
-        }
-    }
-}
-
-// MARK: - Empty state
-
-struct EmptyStateView: View {
-    let symbol: String
-    let title: String
-    let message: String
-    var actionTitle: String?
-    var action: (() -> Void)?
-
-    init(symbol: String, title: String, message: String, actionTitle: String? = nil, action: (() -> Void)? = nil) {
-        self.symbol = symbol
-        self.title = title
-        self.message = message
-        self.actionTitle = actionTitle
-        self.action = action
-    }
-
-    var body: some View {
-        VStack(spacing: Theme.Spacing.md) {
-            Image(systemName: symbol)
-                .font(.system(size: 40, weight: .light))
-                .foregroundStyle(.tertiary)
-                .symbolRenderingMode(.hierarchical)
-                .padding(.bottom, Theme.Spacing.xs)
-            Text(title)
-                .font(Theme.Typography.title)
-            Text(message)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 360)
-            if let actionTitle, let action {
-                Button(actionTitle, action: action)
-                    .buttonStyle(PrimaryButtonStyle())
-                    .padding(.top, Theme.Spacing.sm)
-            }
-        }
-        .padding(Theme.Spacing.xxl)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -312,6 +146,14 @@ struct WaveformView: View {
     }
 }
 
+/// Redraws `content` as the playback position moves, leaving the views around it alone.
+struct PlaybackPositionReader<Content: View>: View {
+    @ObservedObject var clock: PlaybackClock
+    @ViewBuilder let content: (TimeInterval) -> Content
+
+    var body: some View { content(clock.currentTime) }
+}
+
 /// Live input level bars (e.g. while recording). `levels` oldest → newest, 0...1.
 struct LiveLevelView: View {
     let levels: [Float]
@@ -354,11 +196,11 @@ struct ModelBadge: View {
             if let systemImage { Image(systemName: systemImage).imageScale(.small) }
             Text(text)
         }
-        .font(.caption2.weight(.semibold))
+        .font(.system(size: 10, weight: .medium))
         .foregroundStyle(color)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(Capsule().fill(color.opacity(0.12)))
+        .padding(.horizontal, 5)
+        .padding(.vertical, 1)
+        .background(RoundedRectangle(cornerRadius: 3, style: .continuous).fill(color.opacity(0.14)))
         .fixedSize()
     }
 }
@@ -416,31 +258,6 @@ private struct PulseModifier: ViewModifier {
     }
 }
 
-/// Thin progress bar with label, used for downloads.
-struct DownloadProgressView: View {
-    let job: DownloadJob
-    var onCancel: (() -> Void)?
-
-    var body: some View {
-        HStack(spacing: Theme.Spacing.sm) {
-            ProgressView(value: job.fractionCompleted)
-                .progressViewStyle(.linear)
-                .frame(minWidth: 80)
-            Text(job.status == .queued ? "Queued" : "\(Int(job.fractionCompleted * 100))%")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(width: 44, alignment: .trailing)
-            if let onCancel {
-                Button(action: onCancel) {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("Cancel download")
-            }
-        }
-    }
-}
-
 // MARK: - Misc
 
 /// Inline error / info banner.
@@ -468,35 +285,39 @@ struct InlineBanner: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: Theme.Spacing.sm) {
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.sm) {
             Image(systemName: symbol).foregroundStyle(color)
-            Text(message).font(.callout).textSelection(.enabled)
+            Text(message).font(Theme.Dense.ui).textSelection(.enabled)
+                .foregroundStyle(Theme.Surface.textPrimary)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if let actionTitle, let action {
-                Button(actionTitle, action: action).buttonStyle(.secondary)
+                Button(actionTitle, action: action)
+                    .buttonStyle(.compact)
+                    .controlSize(.small)
             }
         }
-        .padding(Theme.Spacing.md)
-        .background(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous).fill(color.opacity(0.1)))
+        .font(Theme.Dense.ui)
+        .padding(.horizontal, Theme.Spacing.sm + 2)
+        .padding(.vertical, Theme.Spacing.sm)
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.xs, style: .continuous).fill(color.opacity(0.1)))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.xs, style: .continuous).strokeBorder(color.opacity(0.22)))
     }
 }
 
-/// Round play/pause control.
+/// Flat play/pause control in the toolbar-icon style: accent glyph on a subtle fill, hover highlight.
 struct PlayPauseButton: View {
     let isPlaying: Bool
-    var size: CGFloat = 36
+    var size: CGFloat = 26
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                .font(.system(size: size * 0.4, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: size, height: size)
-                .background(Circle().fill(Color.accentColor))
+                .font(.system(size: size * 0.42, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
                 .contentTransition(.symbolEffect(.replace))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ToolbarIconButtonStyle(isActive: true, size: size))
         .help(isPlaying ? "Pause" : "Play")
         .accessibilityLabel(isPlaying ? "Pause" : "Play")
     }

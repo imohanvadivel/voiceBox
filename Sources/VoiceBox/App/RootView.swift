@@ -1,20 +1,58 @@
+import AppKit
 import SwiftUI
 
+/// Editor-style shell, top to bottom: a 38pt title bar unified with the window frame (traffic
+/// lights, "VoiceBox", the task tabs, the Downloads button), a service notice when the service
+/// isn't running, the full-bleed task content on the canvas, and a 24pt status bar.
+///
+/// Before the workspace: the service setup, then once the starter-models screen (Kokoro and
+/// Whisper Tiny), unless the user already has a model for each task.
 struct RootView: View {
     @EnvironmentObject private var app: AppState
     @EnvironmentObject private var backend: BackendManager
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var titleBar = TitleBarMetrics()
+    @AppStorage(SettingsKey.starterModelsSeen) private var starterModelsSeen = false
+    /// Decided once the installed models are known, so finishing a download doesn't hide the screen.
+    @State private var showsStarterModels = false
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            Sidebar()
-                .navigationSplitViewColumnWidth(min: Theme.Layout.sidebarMinWidth,
-                                                ideal: Theme.Layout.sidebarIdealWidth, max: 280)
-        } detail: {
-            detail
+        VStack(spacing: 0) {
+            TitleBar(metrics: titleBar, showsWorkspaceControls: !needsSetup && !showsStarterModels)
+            Hairline()
+            // Backgrounds below don't extend into the title-bar safe area, so they can't paint
+            // over the title-bar row.
+            if needsSetup {
+                SetupView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.Surface.canvas, ignoresSafeAreaEdges: [])
+            } else if showsStarterModels {
+                StarterModelsView {
+                    starterModelsSeen = true
+                    withAnimation(Theme.Animation.standard) { showsStarterModels = false }
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Theme.Surface.canvas, ignoresSafeAreaEdges: [])
+                .transition(.opacity)
+            } else {
+                ServiceNoticeBar()
+                WorkspaceContent()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.Surface.canvas, ignoresSafeAreaEdges: [])
+                StatusBar()
+            }
         }
-        .frame(minWidth: Theme.Layout.windowMinSize.width, minHeight: Theme.Layout.windowMinSize.height)
+        .ignoresSafeArea(.container, edges: .top)
+        .modifier(HiddenToolbarBackground())
+        .background(Theme.Surface.chrome)
+        .background(WindowChromeConfigurator(metrics: $titleBar))
+        .foregroundStyle(Theme.Surface.textPrimary)
+        .frame(width: Theme.Layout.windowSize.width, height: Theme.Layout.windowSize.height)
+        .onChange(of: app.isBackendReady && app.hasLoadedInstalledModels, initial: true) { decideStarterModels() }
+        .sheet(item: Binding(get: { app.modelBrowserTask.map(BrowserRequest.init) },
+                             set: { app.modelBrowserTask = $0?.task })) { request in
+            ModelBrowserSheet(task: request.task)
+                .environmentObject(app)
+        }
         .alert("Something went wrong",
                isPresented: Binding(get: { app.lastError != nil }, set: { if !$0 { app.lastError = nil } }),
                presenting: app.lastError) { _ in
@@ -24,17 +62,17 @@ struct RootView: View {
         }
     }
 
-    @ViewBuilder
-    private var detail: some View {
-        if needsSetup {
-            SetupView()
+    private struct BrowserRequest: Identifiable {
+        let task: ModelTask
+        var id: String { task.rawValue }
+    }
+
+    private func decideStarterModels() {
+        guard !starterModelsSeen, !showsStarterModels, app.isBackendReady, app.hasLoadedInstalledModels else { return }
+        if StarterModelsView.hasModelsForBothTasks(app) {
+            starterModelsSeen = true
         } else {
-            switch app.selectedSection {
-            case .speak: SpeakView()
-            case .transcribe: TranscribeView()
-            case .models: ModelsView()
-            case .history: HistoryView()
-            }
+            showsStarterModels = true
         }
     }
 
@@ -47,98 +85,270 @@ struct RootView: View {
     }
 }
 
-private struct Sidebar: View {
-    @EnvironmentObject private var app: AppState
+// MARK: - Title bar
 
-    var body: some View {
-        List(selection: Binding(get: { Optional(app.selectedSection) },
-                                set: { if let s = $0 { app.selectedSection = s } })) {
-            Section {
-                ForEach(SidebarSection.allCases) { section in
-                    Label(section.title, systemImage: section.symbol)
-                        .badge(badge(for: section))
-                        .tag(section)
-                }
-            }
+/// macOS 15+ (and 26's glass toolbar) paint the empty toolbar's background over the title-bar
+/// row drawn below it, hiding the task tabs; keep the toolbar transparent so the row shows.
+private struct HiddenToolbarBackground: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        } else {
+            content
         }
-        .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            BackendStatusFooter()
-        }
-    }
-
-    private func badge(for section: SidebarSection) -> Int {
-        section == .models ? app.activeDownloads.count : 0
     }
 }
 
-/// Engine status + quick actions, pinned to the sidebar bottom.
-private struct BackendStatusFooter: View {
+/// `[traffic lights] VoiceBox  Text to Speech | Speech to Text  ……  [↓]`
+private struct TitleBar: View {
+    @EnvironmentObject private var app: AppState
+    let metrics: TitleBarMetrics
+    let showsWorkspaceControls: Bool
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.md) {
+            Text("VoiceBox")
+                .font(Theme.Dense.title)
+                .foregroundStyle(Theme.Surface.textPrimary)
+                .allowsHitTesting(false)
+            if showsWorkspaceControls {
+                TaskTabs(selection: $app.selectedTask,
+                         items: WorkspaceTask.allCases.map { (value: $0, title: $0.title) })
+                    .help("Switch task (⌘1 / ⌘2)")
+                Spacer(minLength: Theme.Spacing.md)
+                DownloadsButton()
+            } else {
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.leading, metrics.leadingInset)
+        .padding(.trailing, Theme.Spacing.sm)
+        .frame(height: metrics.height)
+        .frame(maxWidth: .infinity)
+        .background(WindowDragArea())
+        .background(Theme.Surface.chrome)
+    }
+}
+
+// MARK: - Content
+
+private struct WorkspaceContent: View {
+    @EnvironmentObject private var app: AppState
+
+    var body: some View {
+        Group {
+            switch app.selectedTask {
+            case .tts: SpeakView()
+            case .stt: TranscribeView()
+            }
+        }
+        .background {
+            // Clicking empty space ends text editing so Space controls playback.
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture { NSApp.keyWindow?.makeFirstResponder(nil) }
+        }
+    }
+}
+
+/// Slim full-width notice under the title bar while the service is starting, stopped or failed.
+private struct ServiceNoticeBar: View {
     @EnvironmentObject private var app: AppState
     @EnvironmentObject private var backend: BackendManager
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            Divider().padding(.bottom, Theme.Spacing.xs)
-            HStack(spacing: Theme.Spacing.sm) {
-                StatusPill(status: app.backendStatus)
-                Spacer(minLength: 0)
-                Menu {
-                    switch app.backendStatus {
-                    case .ready:
-                        Button("Restart Engine") { Task { await backend.restart() } }
-                        Button("Stop Engine") { Task { await backend.stop() } }
-                    case .stopped, .failed:
-                        if backend.isInstalled {
-                            Button("Start Engine") { backend.startIfNeeded() }
-                        }
-                    default:
-                        EmptyView()
+        if let notice {
+            VStack(spacing: 0) {
+                HStack(spacing: Theme.Spacing.sm) {
+                    if notice.busy {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: notice.symbol).foregroundStyle(notice.color)
                     }
-                    Divider()
-                    Button("Show Engine Log") { NSWorkspace.shared.open(backend.logFileURL) }
-                    Button("Open Data Folder") { NSWorkspace.shared.open(AppPaths.appSupport) }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
+                    Text(notice.message)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .foregroundStyle(Theme.Surface.textPrimary)
+                        .help(notice.message)
+                    Spacer(minLength: Theme.Spacing.sm)
+                    if let title = notice.actionTitle {
+                        Button(title, action: notice.action)
+                            .buttonStyle(.compact)
+                            .controlSize(.small)
+                    }
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("Engine options")
+                .font(Theme.Dense.ui)
+                .padding(.horizontal, Theme.Spacing.md)
+                .frame(height: 28)
+                .background(notice.color.opacity(0.08), ignoresSafeAreaEdges: [])
+                Hairline()
             }
-            if let detail = detailText {
-                Text(detail)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .truncationMode(.tail)
-                    .help(detail)
-            }
-            if case .stopped = app.backendStatus, backend.isInstalled {
-                Button("Start Engine") { backend.startIfNeeded() }
-                    .buttonStyle(.secondary)
-                    .controlSize(.small)
-            } else if case .failed = app.backendStatus, backend.isInstalled {
-                Button("Retry") { Task { await backend.restart() } }
-                    .buttonStyle(.secondary)
-                    .controlSize(.small)
-            }
+            .transition(.opacity)
         }
-        .padding(.horizontal, Theme.Spacing.md)
-        .padding(.bottom, Theme.Spacing.md)
     }
 
-    private var detailText: String? {
+    private struct Notice {
+        let message: String
+        let symbol: String
+        let color: Color
+        var busy = false
+        var actionTitle: String?
+        var action: () -> Void = {}
+    }
+
+    private var notice: Notice? {
+        switch app.backendStatus {
+        case .starting:
+            return Notice(message: "Starting the local LLM service…", symbol: "hourglass", color: .accentColor, busy: true)
+        case .stopped:
+            return Notice(message: "The local LLM service is stopped.", symbol: "pause.circle.fill",
+                          color: Theme.Colors.warning, actionTitle: "Start") { backend.startIfNeeded() }
+        case .failed(let message):
+            let first = message.components(separatedBy: "\n").first ?? message
+            return Notice(message: "The local LLM service couldn't start: \(first)", symbol: "xmark.octagon.fill",
+                          color: Theme.Colors.danger, actionTitle: "Retry") { Task { await backend.restart() } }
+        case .ready, .notInstalled, .installing:
+            return nil
+        }
+    }
+}
+
+// MARK: - Status bar
+
+/// 24pt bar on the chrome color: the service menu on the left; the loaded model, its memory and
+/// keyboard hints on the right.
+private struct StatusBar: View {
+    @EnvironmentObject private var app: AppState
+    @EnvironmentObject private var backend: BackendManager
+    @EnvironmentObject private var player: AudioPlayer
+    @State private var memory: Int64?
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.md) {
+            serviceMenu
+            Spacer(minLength: Theme.Spacing.md)
+            modelInfo
+            ForEach(hints, id: \.self) { hint in
+                Text(hint)
+                    .foregroundStyle(Theme.Surface.textTertiary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+        }
+        .font(Theme.Dense.small)
+        .padding(.horizontal, Theme.Spacing.sm)
+        .frame(height: Theme.Dense.statusBarHeight)
+        .frame(maxWidth: .infinity)
+        .background(Theme.Surface.chrome, ignoresSafeAreaEdges: [])
+        .onChange(of: app.loadedModelIDs, initial: true) { refreshMemory() }
+        .onChange(of: app.loadingModelIDs) { refreshMemory() }
+        .onChange(of: app.backendStatus) { refreshMemory() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshMemory()
+        }
+    }
+
+    // MARK: Service
+
+    private var serviceMenu: some View {
+        Menu {
+            serviceMenuItems
+        } label: {
+            HStack(spacing: 5) {
+                StatusPill(status: app.backendStatus, compact: true)
+                    .scaleEffect(0.8)
+                Text("Local LLM service · \(statusText)")
+            }
+            .font(Theme.Dense.small)
+            .foregroundStyle(Theme.Surface.textSecondary)
+            .padding(.horizontal, 5)
+            .frame(height: 20)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(ToolbarIconButtonStyle(size: 20))
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Start, stop or restart the local LLM service")
+        .accessibilityLabel("Local LLM service, \(statusText)")
+    }
+
+    @ViewBuilder
+    private var serviceMenuItems: some View {
         switch app.backendStatus {
         case .ready:
-            let device = backend.health?.device.map { $0.uppercased() } ?? nil
-            return device.map { "Running locally on \($0)" } ?? "Running locally"
-        case .failed(let message):
-            return message.components(separatedBy: "\n").first
-        case .installing(let log):
-            return log
-        default:
-            return nil
+            Button("Restart") { Task { await backend.restart() } }
+            Button("Stop") { Task { await backend.stop() } }
+        case .stopped:
+            Button("Start") { backend.startIfNeeded() }
+                .disabled(!backend.isInstalled)
+        case .failed:
+            Button("Retry") { Task { await backend.restart() } }
+                .disabled(!backend.isInstalled)
+        case .starting, .installing, .notInstalled:
+            Button("Stop") { Task { await backend.stop() } }
+                .disabled(true)
+        }
+        Divider()
+        Button("Show Log") { NSWorkspace.shared.open(backend.logFileURL) }
+    }
+
+    private var statusText: String {
+        switch app.backendStatus {
+        case .ready: return backend.health?.device?.uppercased() ?? "Running"
+        case .starting: return "Starting…"
+        case .stopped: return "Stopped"
+        case .failed: return "Couldn't start"
+        case .installing: return "Installing…"
+        case .notInstalled: return "Not installed"
+        }
+    }
+
+    // MARK: Model info
+
+    private var task: ModelTask { app.selectedTask.modelTask }
+
+    @ViewBuilder
+    private var modelInfo: some View {
+        let id = app.selectedModelID(for: task)
+        let name = app.model(id: id)?.name ?? id
+        HStack(spacing: 6) {
+            if app.isLoadingModel(id) {
+                Text("Loading \(name)…").foregroundStyle(Theme.Surface.textSecondary)
+            } else if app.isLoaded(id) {
+                Image(systemName: task == .tts ? "waveform" : "text.bubble")
+                    .foregroundStyle(Theme.Surface.textTertiary)
+                Text(name).foregroundStyle(Theme.Surface.textSecondary)
+            } else if app.isBackendReady {
+                Text(task == .tts ? "No speech model loaded" : "No transcription model loaded")
+                    .foregroundStyle(Theme.Surface.textTertiary)
+            }
+            if let memory, app.isBackendReady {
+                // Labelled, since it covers every loaded model, not just this task's.
+                Text("Service \(Format.bytes(memory))")
+                    .font(Theme.Dense.digits)
+                    .foregroundStyle(Theme.Surface.textTertiary)
+                    .help("Memory used by the local LLM service, including every loaded model")
+            }
+        }
+        .lineLimit(1)
+        .truncationMode(.middle)
+    }
+
+    private var hints: [String] {
+        let play = player.hasAudio ? ["Space Play"] : []
+        switch app.selectedTask {
+        case .tts: return play
+        case .stt: return play + ["⌘R Record"]
+        }
+    }
+
+    /// One read of the service's footprint per model-state change (no polling).
+    private func refreshMemory() {
+        guard app.isBackendReady else { memory = nil; return }
+        Task.detached(priority: .utility) {
+            let value = ServiceMemory.footprint()
+            await MainActor.run { memory = value }
         }
     }
 }

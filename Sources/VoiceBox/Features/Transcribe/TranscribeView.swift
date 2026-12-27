@@ -1,59 +1,112 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Speech-to-text screen: record or drop audio, pick model/language/options, read and export the transcript.
+/// Speech-to-text panel of the single-page workspace, in the editor layout.
+///
+/// Top to bottom: two compact input panes side by side (Record | Drop or choose a file) with a
+/// hairline between them; the option strip — model chip, ⚙ Options, language, Translate and the
+/// model's basic settings (timestamps) on the left, status and Transcribe on the right; then the
+/// transcript pane with Copy / Export. Only one thing happens at a time: recording, opening a file
+/// or transcribing each lock the other inputs until they finish.
 struct TranscribeView: View {
     @EnvironmentObject private var app: AppState
-    @EnvironmentObject private var backend: BackendManager
     @EnvironmentObject private var player: AudioPlayer
     @EnvironmentObject private var recorder: AudioRecorder
     @EnvironmentObject private var history: HistoryStore
     @ObservedObject private var session = TranscribeSession.shared
+    @ObservedObject private var capabilityStore = ModelCapabilitiesStore.shared
+    @ObservedObject private var paramStore = ModelParamStore.shared
 
     @AppStorage(SettingsKey.sttLanguage) private var language = ""
-    @AppStorage(SettingsKey.sttTimestamps) private var timestamps = false
+    /// Used only when the service can't describe the model's settings.
+    @AppStorage(SettingsKey.sttTimestamps) private var legacyTimestamps = false
     @AppStorage(TranscribeSettingsKey.translate) private var translate = false
 
     @State private var showImporter = false
     @State private var isDropTargeted = false
     @FocusState private var focused: Bool
 
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
-                header
-                if app.installedSTTModels.isEmpty && app.isBackendReady && app.hasLoadedInstalledModels {
-                    noModelState
-                } else {
-                    optionsBar
-                    inputSection
-                    if let message = session.errorMessage {
-                        InlineBanner(kind: .error, message: message, actionTitle: "Dismiss") {
-                            withAnimation(Theme.Animation.quick) { session.errorMessage = nil }
-                        }
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                    }
-                    if session.input != nil || session.phase == .transcribing { actionRow }
-                    if let output = session.output {
-                        TranscriptResultView(output: output, fallbackDuration: session.input?.duration)
-                            .transition(.opacity.combined(with: .move(edge: .bottom)))
-                    }
-                }
-            }
-            .padding(Theme.Spacing.screen)
-            .frame(maxWidth: Theme.Layout.contentMaxWidth)
-            .frame(maxWidth: .infinity)
-            .animation(Theme.Animation.standard, value: session.phase)
-            .animation(Theme.Animation.standard, value: session.input)
-            .animation(Theme.Animation.standard, value: recorder.isRecording)
-            .animation(Theme.Animation.standard, value: session.output?.result.text)
-            .animation(Theme.Animation.quick, value: session.errorMessage)
+    /// Height of the input row in every state (choose, recording, loaded), so nothing below jumps.
+    static let inputHeight: CGFloat = 128
+
+    /// Recording, opening a file or transcribing.
+    private var isBusy: Bool { recorder.isRecording || session.phase != .idle || session.waitingForModel != nil }
+
+    private var modelID: String { app.selectedSTTModelID }
+
+    /// Options follow the model the chip shows; with nothing loaded every option is offered.
+    private var activeModel: ModelInfo? {
+        let id = modelID
+        return app.isInstalled(id) && (app.isLoaded(id) || app.isLoadingModel(id) || app.canReloadAfterIdle(id))
+            ? app.selectedSTTModel : nil
+    }
+    private var capabilities: TranscribeCapabilities { .of(activeModel) }
+
+    // MARK: Model settings from the service
+
+    private var capabilityKey: String? {
+        guard app.isBackendReady, app.isInstalled(modelID) else { return nil }
+        return ModelCapabilitiesStore.key(modelID: modelID, voice: nil, language: nil)
+    }
+
+    /// Settings for the shown model; nil while loading (nothing shown) or when unavailable.
+    private var modelCapabilities: ModelCapabilities? {
+        activeModel == nil ? nil : capabilityStore.parameterSource(for: capabilityKey, modelID: modelID)
+    }
+
+    /// The service couldn't describe the model: keep the built-in Timestamps checkbox.
+    private var capabilitiesFailed: Bool {
+        activeModel != nil && capabilityStore.state(for: capabilityKey) == .failed && modelCapabilities == nil
+    }
+
+    /// A run for the selected model. Its options are resolved again if another model is selected
+    /// before inference starts (e.g. while a file converts or the model reloads).
+    private func makeRun() -> TranscribeRun {
+        let (app, capabilityStore, paramStore) = (app, capabilityStore, paramStore)
+        let (language, translate, legacyTimestamps) = (language, translate, legacyTimestamps)
+        return TranscribeRun(modelID: modelID) { id in
+            // Settings go out only when the service described this model (unknown keys are rejected).
+            let caps = app.isInstalled(id)
+                ? capabilityStore.parameterSource(for: ModelCapabilitiesStore.key(modelID: id, voice: nil, language: nil),
+                                                  modelID: id)
+                : nil
+            return TranscribeOptions.resolve(model: app.model(id: id), capabilities: caps, language: language,
+                                             translate: translate, legacyTimestamps: legacyTimestamps,
+                                             paramStore: paramStore)
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .navigationTitle("Transcribe")
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            inputSection
+                .frame(maxWidth: .infinity)
+                .frame(height: Self.inputHeight)
+            Hairline()
+            controlStrip
+            Hairline()
+            if recorder.permission == .denied, !recorder.isRecording {
+                PaneNotice(kind: .warning, message: "Microphone access is turned off for VoiceBox.",
+                           actionTitle: "Open Settings", action: openMicrophoneSettings)
+                Hairline()
+            }
+            if let message = session.errorMessage {
+                PaneNotice(kind: .error, message: message, onDismiss: {
+                    withAnimation(Theme.Animation.quick) { session.errorMessage = nil }
+                })
+                .transition(.opacity)
+                Hairline()
+            }
+            transcriptPane
+        }
+        .background(Theme.Surface.canvas)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(Theme.Animation.quick, value: session.phase)
+        .animation(Theme.Animation.quick, value: session.input)
+        .animation(Theme.Animation.quick, value: recorder.isRecording)
+        .animation(Theme.Animation.quick, value: session.errorMessage)
         .dropDestination(for: URL.self) { urls, _ in
             handleDrop(urls)
-        } isTargeted: { isDropTargeted = $0 }
+        } isTargeted: { isDropTargeted = $0 && !isBusy }
         .fileImporter(isPresented: $showImporter,
                       allowedContentTypes: TranscribeAudioConverter.contentTypes,
                       allowsMultipleSelection: false) { result in
@@ -76,126 +129,20 @@ struct TranscribeView: View {
             handlePendingAction()
         }
         .onChange(of: session.pendingAction) { _, _ in handlePendingAction() }
+        .onChange(of: modelStateKey, initial: true) { _, _ in session.modelStateChanged(app: app, history: history) }
+        .task(id: capabilityKey ?? "") {
+            guard capabilityKey != nil else { return }
+            await capabilityStore.load(modelID: modelID, voice: nil, language: nil, api: app.api)
+        }
         .onReceive(NotificationCenter.default.publisher(for: .voiceBoxPrimaryAction)) { _ in
+            guard app.selectedTask == .stt else { return }
             if recorder.isRecording { stopRecording() } else { startTranscription() }
         }
     }
 
-    // MARK: Header
-
-    private var header: some View {
-        HStack(alignment: .center, spacing: Theme.Spacing.md) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Transcribe").font(Theme.Typography.largeTitle)
-                Text("Turn speech into text, privately on your Mac.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            Spacer()
-            if !app.installedSTTModels.isEmpty { modelPicker }
-            if session.input != nil || session.output != nil {
-                Button {
-                    recorder.cancel()
-                    session.reset(player: player)
-                } label: {
-                    Label("New", systemImage: "plus")
-                }
-                .buttonStyle(.secondary)
-                .disabled(session.phase == .transcribing)
-                .help("Start over with new audio")
-            }
-        }
-    }
-
-    private var modelPicker: some View {
-        Menu {
-            Picker("Model", selection: $app.selectedSTTModelID) {
-                ForEach(app.installedSTTModels) { model in
-                    Text(model.name + (model.sizeBytes.map { "  ·  \(Format.bytes($0))" } ?? "")).tag(model.id)
-                }
-            }
-            .pickerStyle(.inline)
-            Divider()
-            Button("Get More Models…") { app.selectedSection = .models }
-        } label: {
-            Label(app.selectedSTTModel?.name ?? "Choose Model", systemImage: "cpu")
-        }
-        .menuStyle(.button)
-        .fixedSize()
-        .disabled(session.phase == .transcribing)
-        .help("Speech-to-text model")
-    }
-
-    // MARK: Options
-
-    private var optionsBar: some View {
-        // One row when there's room; in narrow windows the toggles move under the language picker.
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: Theme.Spacing.lg) {
-                languagePicker
-                translateToggle
-                timestampsToggle
-                Spacer(minLength: 0)
-            }
-            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                languagePicker
-                HStack(spacing: Theme.Spacing.lg) {
-                    translateToggle
-                    timestampsToggle
-                }
-            }
-        }
-        .font(.callout)
-        .disabled(session.phase == .transcribing)
-        .onAppear { validateLanguage() }
-    }
-
-    private var languagePicker: some View {
-        Picker(selection: $language) {
-            Text(TranscribeLanguage.auto.name).tag(TranscribeLanguage.auto.code)
-            Divider()
-            ForEach(TranscribeLanguage.common) { Text($0.name).tag($0.code) }
-        } label: {
-            Label("Language", systemImage: "globe")
-        }
-        .fixedSize()
-        .help("Spoken language. Auto-detect works well for most audio.")
-    }
-
-    private var translateToggle: some View {
-        Toggle(isOn: $translate) {
-            Text("Translate to English")
-        }
-        .toggleStyle(.switch)
-        .controlSize(.small)
-        .disabled(!supportsTranslation)
-        .help(supportsTranslation
-              ? "Output an English translation instead of the original language"
-              : "This model only supports English")
-        .fixedSize()
-    }
-
-    private var timestampsToggle: some View {
-        Toggle(isOn: $timestamps) {
-            Text("Timestamps")
-        }
-        .toggleStyle(.switch)
-        .controlSize(.small)
-        .help("Split the transcript into timestamped segments you can click to replay")
-        .fixedSize()
-    }
-
-    /// English-only checkpoints (e.g. "whisper-small.en") can't translate.
-    private var supportsTranslation: Bool {
-        guard let id = app.selectedSTTModel?.id.lowercased() else { return true }
-        if id.hasSuffix(".en") { return false }
-        if let engine = app.selectedSTTModel?.engine, engine != "whisper" { return false }
-        return true
-    }
-
-    private func validateLanguage() {
-        if !language.isEmpty, !TranscribeLanguage.common.contains(where: { $0.code == language }) {
-            language = ""
-        }
+    private var modelStateKey: String {
+        let id = modelID
+        return "\(id)|\(app.isLoaded(id))|\(app.isLoadingModel(id))"
     }
 
     // MARK: Input
@@ -208,155 +155,235 @@ struct TranscribeView: View {
         } else if let input = session.input {
             InputAudioCard(input: input,
                            samples: session.inputSamples,
-                           isBusy: session.phase == .transcribing,
+                           isBusy: isBusy,
                            onReplace: { showImporter = true },
                            onRecordAgain: startRecording,
                            onClear: { session.reset(player: player) })
                 .overlay {
                     if isDropTargeted {
-                        RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
-                            .strokeBorder(Color.accentColor, lineWidth: 2)
+                        Rectangle().strokeBorder(Color.accentColor, lineWidth: 1)
+                            .background(Color.accentColor.opacity(0.06))
+                            .allowsHitTesting(false)
                     }
                 }
                 .transition(.opacity)
         } else {
-            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                TranscribeInputChooser(isPreparing: session.phase == .preparing,
-                                       isDropTargeted: isDropTargeted,
-                                       onRecord: startRecording,
-                                       onOpen: { showImporter = true })
-                if recorder.permission == .denied {
-                    InlineBanner(kind: .warning,
-                                 message: "Microphone access is turned off for VoiceBox.",
-                                 actionTitle: "Open Settings") { openMicrophoneSettings() }
-                } else {
-                    engineBanner
+            TranscribeInputChooser(isPreparing: session.phase == .preparing,
+                                   isDropTargeted: isDropTargeted,
+                                   onRecord: startRecording,
+                                   onOpen: { showImporter = true })
+                .transition(.opacity)
+        }
+    }
+
+    // MARK: Option strip
+
+    /// Left: model, options, language, translate, settings. Right: status and Transcribe. Wraps when narrow.
+    private var controlStrip: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: Theme.Spacing.sm) {
+                leftControls
+                Spacer(minLength: Theme.Spacing.sm)
+                rightControls
+            }
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                HStack(spacing: Theme.Spacing.sm) { leftControls }
+                HStack(spacing: Theme.Spacing.sm) {
+                    Spacer(minLength: 0)
+                    rightControls
                 }
             }
-            .transition(.opacity)
         }
+        .font(Theme.Dense.ui)
+        .controlSize(.small)
+        .padding(.horizontal, Theme.Spacing.sm + 2)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, minHeight: 34)
+        .background(Theme.Surface.canvas)
     }
 
     @ViewBuilder
-    private var engineBanner: some View {
-        switch app.backendStatus {
-        case .starting:
-            InlineBanner(kind: .info,
-                         message: "The engine is starting. You can record or add audio now and transcribe once it's ready.")
-        case .stopped:
-            InlineBanner(kind: .warning, message: "The engine is stopped.", actionTitle: "Start Engine") {
-                backend.startIfNeeded()
-            }
-        case .failed(let message):
-            InlineBanner(kind: .error,
-                         message: "The engine failed to start: \(message.components(separatedBy: "\n").first ?? message)",
-                         actionTitle: "Retry") {
-                Task { await backend.restart() }
-            }
-        default:
-            EmptyView()
+    private var leftControls: some View {
+        ModelChip(task: .stt, disabled: isBusy)
+        if let caps = modelCapabilities, let model = activeModel {
+            ModelOptionsButton(modelID: model.id, modelName: model.name, parameters: caps.advancedParameters,
+                               modelLoaded: app.isLoaded(model.id))
+                .disabled(isBusy)
         }
-    }
-
-    // MARK: Action row
-
-    private var actionRow: some View {
-        HStack(spacing: Theme.Spacing.md) {
-            if session.phase == .transcribing {
-                Button(role: .cancel) {
-                    session.cancel()
-                } label: {
-                    Text("Cancel")
-                }
-                .buttonStyle(.secondary)
-                .keyboardShortcut(.escape, modifiers: [])
-                TranscribingStatus(startedAt: session.transcribeStartedAt,
-                                   modelName: app.selectedSTTModel?.name,
-                                   audioDuration: session.input?.duration)
-            } else {
-                Text(readinessHint)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+        languagePicker
+        Toggle("Translate to English",
+               isOn: Binding(get: { translate && capabilities.canTranslate }, set: { translate = $0 }))
+            .toggleStyle(.checkbox)
+            .disabled(isBusy || !capabilities.canTranslate)
+            .help(translateHelp)
+            .fixedSize()
+        Group {
+            if let caps = modelCapabilities {
+                InlineParamControls(parameters: caps.basicParameters, modelID: modelID,
+                                    modelLoaded: app.isLoaded(modelID))
+            } else if activeModel == nil || capabilitiesFailed {
+                Toggle("Timestamps", isOn: $legacyTimestamps)
+                    .toggleStyle(.checkbox)
+                    .help("Split the transcript into timed segments you can click to replay, and export subtitles")
+                    .fixedSize()
             }
-            Spacer()
-            Button {
-                startTranscription()
-            } label: {
-                Label(session.output == nil ? "Transcribe" : "Transcribe Again",
-                      systemImage: session.output == nil ? "text.bubble" : "arrow.clockwise")
-            }
-            .buttonStyle(.primary(isLoading: session.phase == .transcribing, tint: Theme.Colors.stt))
-            .disabled(!canTranscribe)
-            .help("Transcribe (⌘↩)")
         }
+        .disabled(isBusy)
     }
 
-    private var canTranscribe: Bool {
-        session.input != nil && session.phase == .idle && !recorder.isRecording
-            && app.isBackendReady && app.selectedSTTModel.map { app.isInstalled($0.id) } == true
-    }
-
-    private var readinessHint: String {
-        if app.backendStatus.isBusy { return "Waiting for the engine to start…" }
-        if !app.isBackendReady { return "Start the engine to transcribe." }
-        if session.output != nil { return "Changed options? Run it again." }
-        return "Press ⌘↩ to transcribe."
-    }
-
-    // MARK: No model
-
-    private var noModelState: some View {
-        let model = app.model(id: AppSettings.defaultSTTModel)
-        let job = app.isDownloading(AppSettings.defaultSTTModel)
-        return VStack(spacing: Theme.Spacing.lg) {
-            Image(systemName: "waveform.and.mic")
-                .font(.system(size: 44, weight: .light))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(Theme.Colors.stt)
-            VStack(spacing: Theme.Spacing.xs) {
-                Text("No speech-to-text model yet").font(Theme.Typography.title)
-                Text("Download Whisper Small to transcribe recordings and audio files in dozens of languages, fully offline.")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 400)
-            }
-            if let job {
-                DownloadProgressView(job: job) { app.cancelDownload(job) }
-                    .frame(maxWidth: 320)
-                Text("Downloading \(model?.name ?? "Whisper Small")…")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
-                HStack(spacing: Theme.Spacing.md) {
-                    Button {
-                        app.download(modelID: AppSettings.defaultSTTModel)
-                    } label: {
-                        Label("Download Whisper Small" + (model?.sizeBytes.map { " · \(Format.bytes($0))" } ?? ""),
-                              systemImage: "arrow.down.circle")
+    /// Native menu: Auto-detect plus the model's languages. Models that understand a single
+    /// language show it, disabled, with an explanation.
+    @ViewBuilder
+    private var languagePicker: some View {
+        if capabilities.canChooseLanguage {
+            let current = capabilities.options(language: language, timestamps: false, translate: false).language
+            Menu {
+                Picker("Language", selection: Binding(get: { current }, set: { language = $0 })) {
+                    Text(TranscribeLanguage.autoTitle).tag("")
+                    Divider()
+                    ForEach(capabilities.sortedLanguages, id: \.code) { item in
+                        Text(item.name).tag(item.code)
                     }
-                    .buttonStyle(.primary(isLoading: false, tint: Theme.Colors.stt))
-                    Button("Browse Models") { app.selectedSection = .models }
-                        .buttonStyle(.secondary)
                 }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } label: {
+                Text(TranscribeLanguage.name(for: current) ?? TranscribeLanguage.autoTitle)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(isBusy)
+            .help("Spoken language. Auto-detect works well for most audio.")
+            .accessibilityLabel("Language")
+        } else {
+            let fixed = capabilities.fixedLanguage ?? ""
+            Menu {
+                EmptyView()
+            } label: {
+                Text(TranscribeLanguage.name(for: fixed) ?? TranscribeLanguage.autoTitle)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(true)
+            .help(fixedLanguageHelp)
+            .accessibilityLabel("Language")
+        }
+    }
+
+    private var fixedLanguageHelp: String {
+        let model = activeModel?.name ?? "This model"
+        if let name = TranscribeLanguage.name(for: capabilities.fixedLanguage) { return "\(model) only understands \(name)" }
+        return "\(model) works out the language on its own"
+    }
+
+    private var translateHelp: String {
+        if capabilities.canTranslate { return "Write the transcript in English, whatever language is spoken" }
+        let model = activeModel?.name ?? "This model"
+        if capabilities.fixedLanguage == "en" { return "\(model) only understands English, so there's nothing to translate" }
+        return "\(model) can't translate. Load a multilingual Whisper model to translate to English."
+    }
+
+    private var rightControls: some View {
+        let reason = session.blockReason(app: app, isRecording: recorder.isRecording)
+        // While busy, Cancel takes Transcribe's place, so the strip stays as wide as it was and
+        // doesn't wrap onto a second row.
+        let busy = session.phase == .transcribing || session.waitingForModel != nil
+        return HStack(spacing: Theme.Spacing.sm) {
+            statusText
+            if busy {
+                Button("Cancel") { session.cancel() }
+                    .buttonStyle(.compact)
+                    .keyboardShortcut(.escape, modifiers: [])
+                    .help("Stop transcribing (Esc)")
+            } else {
+                Button("Transcribe") { startTranscription() }
+                    .buttonStyle(.compactProminent)
+                    .disabled(reason != nil)
+                    .help(reason ?? "Transcribe (⌘↩)")
+                    // Disabled controls don't show tooltips on macOS; a transparent overlay carries the reason.
+                    .overlay {
+                        if let reason { Color.clear.contentShape(Rectangle()).help(reason) }
+                    }
+                    .accessibilityHint(reason ?? "")
             }
         }
-        .padding(Theme.Spacing.xxl)
-        .frame(maxWidth: .infinity)
-        .cardStyle()
+    }
+
+    /// A spinner and the elapsed time while busy (the transcript pane says "Transcribing…"),
+    /// otherwise the selected audio's length.
+    @ViewBuilder
+    private var statusText: some View {
+        Group {
+            if session.phase == .transcribing {
+                HStack(spacing: Theme.Spacing.xs) {
+                    ProgressView().controlSize(.mini)
+                    // The only timer on this panel, and it exists only while transcribing.
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let elapsed = session.transcribeStartedAt.map { context.date.timeIntervalSince($0) } ?? 0
+                        Text(Format.duration(elapsed))
+                    }
+                }
+                .help("Transcribing with \(app.selectedSTTModel?.name ?? "the selected model")")
+            } else if session.waitingForModel != nil {
+                HStack(spacing: Theme.Spacing.xs) {
+                    ProgressView().controlSize(.mini)
+                    Text("Loading…")
+                }
+                .help("Loading \(app.selectedSTTModel?.name ?? "the model") before transcribing")
+            } else if session.phase == .preparing {
+                Text("Opening audio…")
+            } else if let input = session.input, let duration = input.duration {
+                Text(Format.duration(duration))
+                    .help("\(input.displayName) · \(Format.duration(duration)) long")
+            }
+        }
+        .font(Theme.Dense.digits)
+        .foregroundStyle(Theme.Surface.textSecondary)
+        .fixedSize()
+    }
+
+    // MARK: Transcript
+
+    @ViewBuilder
+    private var transcriptPane: some View {
+        if session.phase != .transcribing, let output = session.output {
+            TranscriptResultView(output: output, fallbackDuration: session.input?.duration)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(.opacity)
+        } else {
+            VStack(spacing: Theme.Spacing.xs) {
+                if session.phase == .transcribing || session.waitingForModel != nil {
+                    ProgressView().controlSize(.small)
+                    Text(session.phase == .transcribing ? "Transcribing…" : "Loading the model…")
+                        .font(Theme.Dense.ui)
+                        .foregroundStyle(Theme.Surface.textSecondary)
+                } else {
+                    Text("The transcript appears here.")
+                        .font(Theme.Dense.ui)
+                        .foregroundStyle(Theme.Surface.textTertiary)
+                    Text("Record (⌘R) or drop an audio file, then Transcribe (⌘↩).")
+                        .font(Theme.Dense.small)
+                        .foregroundStyle(Theme.Surface.textTertiary)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Theme.Surface.canvas)
+        }
     }
 
     // MARK: Actions
 
     private func handlePendingAction() {
-        guard let action = session.pendingAction, app.selectedSection == .transcribe else { return }
+        guard let action = session.pendingAction, app.selectedTask == .stt else { return }
         session.pendingAction = nil
         switch action {
         case .toggleRecording: recorder.isRecording ? stopRecording() : startRecording()
-        case .openFile: if !recorder.isRecording && session.phase != .transcribing { showImporter = true }
+        case .openFile: if !isBusy { showImporter = true }
         }
     }
 
     private func startRecording() {
-        guard !recorder.isRecording, session.phase != .transcribing else { return }
+        guard !isBusy else { return }
         player.stop()
         session.errorMessage = nil
         Task {
@@ -381,68 +408,37 @@ struct TranscribeView: View {
     }
 
     private func loadFile(_ url: URL) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        session.loadFile(url, player: player) {
-            if scoped { url.stopAccessingSecurityScopedResource() }
-            autoTranscribe()
+        guard !isBusy else { return }
+        let run = makeRun()
+        session.loadFile(url, player: player) { [weak session, weak app, weak player, weak recorder, weak history] in
+            guard let session, let app, let player, let recorder, let history,
+                  session.canTranscribe(app: app, isRecording: recorder.isRecording) else { return }
+            player.stop()
+            session.transcribeOrReload(app: app, history: history, run: run)
         }
-        // If loading failed synchronously (unsupported type), release access right away.
-        if scoped && session.phase != .preparing { url.stopAccessingSecurityScopedResource() }
     }
 
     private func handleDrop(_ urls: [URL]) -> Bool {
-        guard !recorder.isRecording, session.phase != .transcribing,
-              let url = urls.first(where: \.isFileURL) else { return false }
+        guard !isBusy, let url = urls.first(where: \.isFileURL) else { return false }
         loadFile(url)
         return true
     }
 
     /// Starts transcription right away when everything is ready, so record → text is one step.
     private func autoTranscribe() {
-        guard canTranscribe else { return }
+        guard session.canTranscribe(app: app, isRecording: recorder.isRecording) else { return }
         startTranscription()
     }
 
     private func startTranscription() {
-        guard session.input != nil, !recorder.isRecording else { return }
-        if app.installedSTTModels.isEmpty {
-            session.errorMessage = "Download a speech-to-text model first."
-            return
-        }
+        guard session.input != nil, !recorder.isRecording, session.phase == .idle else { return }
         player.stop()
-        session.transcribe(app: app, history: history,
-                           options: TranscribeOptions(language: language, timestamps: timestamps,
-                                                      translate: translate && supportsTranslation))
+        session.transcribeOrReload(app: app, history: history, run: makeRun())
     }
 
     private func openMicrophoneSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
             NSWorkspace.shared.open(url)
-        }
-    }
-}
-
-/// "Transcribing with Whisper Small… 0:04" with a live timer.
-private struct TranscribingStatus: View {
-    let startedAt: Date?
-    let modelName: String?
-    let audioDuration: Double?
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.5)) { context in
-            let elapsed = startedAt.map { context.date.timeIntervalSince($0) } ?? 0
-            HStack(spacing: Theme.Spacing.sm) {
-                ProgressView().controlSize(.small)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Transcribing\(modelName.map { " with \($0)" } ?? "")…")
-                        .font(.callout.weight(.medium))
-                    Text(elapsed > 8 ? "\(Format.duration(elapsed)) · the first run loads the model, later runs are faster"
-                                     : Format.duration(elapsed))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
         }
     }
 }
