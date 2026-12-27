@@ -10,8 +10,8 @@ Text to speech and speech to text that run entirely on your Mac. No cloud, no ac
 
 | Text to speech | Speech to text |
 | :---: | :---: |
-| [![Typing text, generating speech and playing it](docs/media/speak.webp)](docs/media/speak.mp4) | [![Transcribing an audio file and following along](docs/media/transcribe.webp)](docs/media/transcribe.mp4) |
-| [Watch with sound](docs/media/speak.mp4) | [Watch with sound](docs/media/transcribe.mp4) |
+| [![Typing text, generating speech and playing it](docs/media/speak.webp)](docs/media/speak.mp4?raw=true) | [![Transcribing an audio file and following along](docs/media/transcribe.webp)](docs/media/transcribe.mp4?raw=true) |
+| [Download with sound](docs/media/speak.mp4?raw=true) | [Download with sound](docs/media/transcribe.mp4?raw=true) |
 
 ## What it does
 
