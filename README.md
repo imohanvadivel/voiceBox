@@ -2,6 +2,8 @@
 
 Text to speech and speech to text that run entirely on your Mac. No cloud, no account.
 
+**Try open-weight speech models straight from Hugging Face.** Find one in the app, download it and use it right away.
+
 **[Download for macOS](https://github.com/imohanvadivel/voiceBox/releases/latest)** · macOS 14 or later · Apple silicon
 
 ![VoiceBox reading text aloud, with earlier takes in the history](docs/media/hero.png)
@@ -19,14 +21,19 @@ Text to speech and speech to text that run entirely on your Mac. No cloud, no ac
   </tr>
 </table>
 
+## Try models from Hugging Face
+
+Search Hugging Face without leaving VoiceBox, for text to speech or speech to text. Download a model, select **Use**, and try it on your own text or audio.
+
+The search shows only models that VoiceBox can run, including the Kokoro, MMS, Bark, SpeechT5, Whisper and wav2vec2 families. See [supported models](docs/DEVELOPMENT.md#supported-model-families) for details.
+
+![Choosing a speech model](docs/media/models.png)
+
 ## What it does
 
 - **Speak:** turn text into natural speech. Pick a voice and speed, and keep every take.
 - **Transcribe:** record or drop in an audio file. Get timestamps, translate to English, and export as TXT, SRT or VTT.
-- **Choose your model:** start with Kokoro and Whisper, or browse Hugging Face for more.
 - **Stay private:** once a model is downloaded, everything works offline.
-
-![Choosing a speech model](docs/media/models.png)
 
 ## Get started
 
