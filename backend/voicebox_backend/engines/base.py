@@ -93,12 +93,35 @@ def apply_speed(audio: np.ndarray, speed: float | None) -> np.ndarray:
         return audio
     speed = float(min(max(speed, 0.25), 4.0))
     try:
-        import librosa
-
-        return np.ascontiguousarray(librosa.effects.time_stretch(audio, rate=speed), dtype=np.float32)
+        return _stretch(audio, speed)
     except Exception as exc:  # noqa: BLE001 - never fail synthesis because of speed
         log.warning("time stretch failed (%s); returning unmodified audio", exc)
         return audio
+
+
+def _stretch(audio: np.ndarray, speed: float) -> np.ndarray:
+    """Phase vocoder for mono speech. Engines call this on individual synthesis chunks."""
+    import torch
+
+    n_fft, hop = 2048, 512
+    window = torch.hann_window(n_fft)
+    spectrum = torch.stft(torch.as_tensor(audio, dtype=torch.float32), n_fft, hop,
+                          window=window, pad_mode="constant", return_complex=True)
+    # Interpolate magnitudes at the requested rate. Advance phase by *one* synthesis
+    # hop at each step so changing the duration does not shift the pitch.
+    steps = torch.arange(0, spectrum.size(1), speed, dtype=torch.float64)
+    # A fractional step (e.g. 1.15 across 69 frames) can include the end point.
+    steps = steps[steps < spectrum.size(1)]
+    indices = steps.long()
+    padded = torch.nn.functional.pad(spectrum, (0, 1))
+    left, right = padded[:, indices], padded[:, indices + 1]
+    magnitude = torch.lerp(left.abs(), right.abs(), (steps - indices).float())
+    expected = torch.arange(spectrum.size(0), dtype=torch.float64)[:, None] * (2 * np.pi * hop / n_fft)
+    deviation = (right.angle() - left.angle()) - expected
+    advance = expected + (deviation + np.pi).remainder(2 * np.pi) - np.pi
+    phase = torch.cat((spectrum[:, :1].angle(), advance[:, :-1]), dim=1).cumsum(dim=1)
+    stretched = torch.polar(magnitude, phase.remainder(2 * np.pi).float())
+    return torch.istft(stretched, n_fft, hop, window=window, length=round(audio.size / speed)).numpy()
 
 
 # --------------------------------------------------------------------------- base classes
@@ -203,9 +226,9 @@ def resample(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
     audio = to_mono_float32(audio)
     if orig_sr == target_sr or audio.size == 0:
         return audio
-    import librosa
+    import soxr
 
-    return librosa.resample(audio, orig_sr=orig_sr, target_sr=target_sr).astype(np.float32)
+    return soxr.resample(audio, orig_sr, target_sr, quality="HQ")
 
 
 def dtype_kwargs() -> dict[str, Any]:

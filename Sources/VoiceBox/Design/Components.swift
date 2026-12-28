@@ -79,16 +79,17 @@ struct DensePanel<Content: View>: View {
 
 /// Bar waveform with playback progress. `samples` are 0...1. Tapping/dragging calls `onSeek` with a 0...1 fraction.
 struct WaveformView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let samples: [Float]
     var progress: Double = 0
     var activeColor: Color = .accentColor
-    var inactiveColor: Color = Color.primary.opacity(0.18)
+    var inactiveColor: Color = Color.primary.opacity(0.30)
     var barWidth: CGFloat = 3
     var spacing: CGFloat = 2
     var onSeek: ((Double) -> Void)?
 
     init(samples: [Float], progress: Double = 0, activeColor: Color = .accentColor,
-         inactiveColor: Color = Color.primary.opacity(0.18), barWidth: CGFloat = 3, spacing: CGFloat = 2,
+         inactiveColor: Color = Color.primary.opacity(0.30), barWidth: CGFloat = 3, spacing: CGFloat = 2,
          onSeek: ((Double) -> Void)? = nil) {
         self.samples = samples
         self.progress = progress
@@ -114,6 +115,10 @@ struct WaveformView: View {
                     ctx.fill(path, with: .color(x + barWidth / 2 <= progressX ? activeColor : inactiveColor))
                 }
             }
+            // Leave the scrub target fixed while decoded peaks settle in.
+            .opacity(samples.isEmpty ? 0.35 : 1)
+            .scaleEffect(y: samples.isEmpty && !reduceMotion ? 0.18 : 1)
+            .animation(reduceMotion ? nil : Theme.Animation.swap, value: samples.isEmpty)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)

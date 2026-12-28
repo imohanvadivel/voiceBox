@@ -57,6 +57,8 @@ voiceBox/
 
 - App support dir: `~/Library/Application Support/VoiceBox/`
   - `venv/` — Python 3.12 virtualenv for the backend
+  - `.setup-incomplete` — blocks foreground and login startup until setup succeeds. The app offers Resume.
+  - `.venv-removing/` — retired environment, cleaned on the next setup if interrupted
   - `hf-cache/` — set as `HF_HOME` for the backend (all model weights live here)
   - `history/` — generated audio files (`<uuid>.wav`) + `history.json`
   - `backend.log`
@@ -65,13 +67,13 @@ voiceBox/
   - `service-settings.json` — optional login-service Hugging Face token, with permissions `0600`
 - Backend source: in the app bundle at `VoiceBox.app/Contents/Resources/backend/`; in dev, `<repo>/backend/`.
   The Swift app locates it by: env `VOICEBOX_BACKEND_DIR` → bundle Resources/backend → walk up from executable to find `backend/voicebox_backend`.
-- Python: `<appsupport>/venv/bin/python`. If missing, app shows SetupView which runs `backend/setup_env.sh <venv_path>` and streams its stdout.
+- Python: `<appsupport>/venv/bin/python`. If missing or setup is incomplete, the app shows SetupView which runs `backend/setup_env.sh <venv_path> [--reinstall]` and streams its stdout.
 
 ## Backend process
 
 - Launch: `<venv>/bin/python -m voicebox_backend.server --port <port>` with cwd = backend dir,
   env `HF_HOME=<appsupport>/hf-cache`, `PYTORCH_ENABLE_MPS_FALLBACK=1`, `TOKENIZERS_PARALLELISM=false`.
-- Port: app picks a free port (default try 47860). Backend prints `VOICEBOX_READY port=<port>` to stdout once listening.
+- Port: app passes `--port 0` for OS assignment and verifies `service.json` against the child PID and `/health`. Backend prints `VOICEBOX_READY port=<port>` to stdout once listening.
 - Binds 127.0.0.1 only. Swift polls `GET /health` until 200 (timeout 60s).
 - Optional login startup uses `SMAppService.agent(plistName:)` and the bundled
   `Contents/Library/LaunchAgents/com.voicebox.local-service.plist`. Its `BundleProgram` is
@@ -120,6 +122,9 @@ load ran it, else `mps` on Apple silicon with torch installed (`cpu` otherwise; 
 Server-side, cursor-paged search of the Hugging Face Hub (`huggingface_hub.HfApi.list_models`, pipeline_tag
 `text-to-speech` or `automatic-speech-recognition`, no total cap), each row annotated with support detection.
 → `{"models":[Model], "next_cursor":"<token>"|null, "offline":bool}`.
+- On the first page a full `owner/name` query checks that repo directly. A match returns one model,
+  or an empty list with an optional `notice` describing incompatibility or a task mismatch. An unresolved
+  ID falls back to substring search. The app extracts the repo ID from Hugging Face links.
 - `limit` is the page size (1–200). Pass `next_cursor` back as `cursor` (with the same task/search/sort/
   supported_only) for the next page; `next_cursor` is null only when the Hub has no more results.
 - The server keeps one lazily consumed Hub iterator per query (the Hub paginates via Link headers) and pulls
@@ -221,7 +226,7 @@ optional `params` (a JSON object as text, e.g. `{"timestamps":"word","num_beams"
 invalid JSON → 422 `"Settings must be a JSON object."`). `params.timestamps` (`none|segment|word`) wins over the top-level `timestamps`;
 with `word`, each segment is one word.
 → `{"text":"...","language":"en","duration_seconds":12.3,"generation_seconds":1.2,"segments":[{"start":0.0,"end":2.5,"text":"..."}]}`
-Audio decode: use `soundfile`/`librosa` (librosa handles m4a/mp3 via audioread/ffmpeg if present); Swift side converts recordings to 16 kHz mono WAV before upload so it always works.
+Audio decoding uses `soundfile`, with macOS `afconvert` or optional `ffmpeg` as fallbacks and SoXR for resampling. Swift converts recordings to 16 kHz mono WAV before upload.
 
 ### `POST /models/{model_id:path}/unload` → `{"unloaded":true}`
 ### `POST /shutdown` → graceful exit.
@@ -239,7 +244,7 @@ Audio decode: use `soundfile`/`librosa` (librosa handles m4a/mp3 via audioread/f
 - `setup_env.sh` also installs spaCy `en_core_web_sm` (needed by Kokoro English G2P) and `pip`.
 - `VOICEBOX_PARENT_PID` (set by the app): the server polls it every second and exits if the app died, so a crashed/force-quit app never leaves an orphan backend.
 - Catalog detection marks `mlx-community/*`, `onnx-community/*`, `Xenova/*` and `*-mlx`/`*-onnx` repos unsupported even if they carry `transformers` tags; downloads fail fast if a repo has no `.safetensors`/`.bin`/`.pth` weights.
-- Generic engines are restricted to architectures they can run: `transformers-tts` only for `musicgen*` model types, `transformers-asr` only for CTC/seq2seq types listed in `registry.PIPELINE_ASR_TYPES`; other architectures (qwen3_asr, parler_tts, vibevoice, llama-based TTS, ...) and `custom_code` repos are unsupported. The catalog listing expands `config` (same request, no per-row fetch) to get `model_type`.
+- Generic engines support `musicgen*` for `transformers-tts` and CTC/seq2seq types listed in `registry.PIPELINE_ASR_TYPES` for `transformers-asr`. Parakeet CTC additionally requires an environment with `librosa`. The catalog and installed models reflect that requirement after a reinstall. Other architectures (qwen3_asr, parler_tts, vibevoice, llama-based TTS, ...) and `custom_code` repos are unsupported. The catalog listing expands `config` (same request, no per-row fetch) to get `model_type`.
 - All model loads/forward passes run under one process-wide `engines.base.DEVICE_LOCK` (concurrent Metal encoding aborts the process). `/tts` and `/stt` re-check `installed` under the model lock and return 409 if the model was deleted meanwhile.
 - Per-model request locks are reference-counted across holders and waiters, then removed. Cache
   misses serialize eviction and loading so even parallel requests keep at most two models in memory.
@@ -270,7 +275,7 @@ Audio decode: use `soundfile`/`librosa` (librosa handles m4a/mp3 via audioread/f
   `ModelInfo, VoiceInfo, VoicesResponse, DownloadJob, StorageInfo, HealthInfo, TranscriptionResult, Segment, TTSResult(audioURL, sampleRate, duration, generationSeconds)`.
 - `APIClient` (actor or final class, async/await, URLSession): methods
   `health()`, `installedModels()`, `curatedModels()`, `catalog(task:search:limit:supportedOnly:sort:cursor:)`
-  (→ `CatalogResult(models, offline, nextCursor)`),
+  (→ `CatalogResult(models, offline, nextCursor, notice?)`),
   `voices(modelID:)`, `startDownload(modelID:)`, `downloads()`, `cancelDownload(jobID:)`, `deleteModel(modelID:)`,
   `storage()`, `synthesize(modelID:text:voice:speed:language:) -> TTSResult` (writes wav into history dir),
   `transcribe(fileURL:modelID:language:timestamps:task:) -> TranscriptionResult` (streams the multipart body from
@@ -285,7 +290,7 @@ Audio decode: use `soundfile`/`librosa` (librosa handles m4a/mp3 via audioread/f
   (transparent hidden title, full-size content, empty compact toolbar so the traffic lights center in the row):
   "VoiceBox", the task tabs **Text to Speech | Speech to Text** (⌘1/⌘2, persisted as `workspace.task`) and, on
   the right, the Downloads button (progress ring + count while jobs run). A slim notice row appears under it while
-  the service is starting, stopped or failed. Middle: the task panel (Speak / Transcribe), full-bleed on
+  the service is stopped or has failed. Middle: the task panel (Speak / Transcribe), full-bleed on
   `Theme.Surface.canvas`, each with a `ModelChip` (`[⏏] model ⌄`, loading bar while loading or downloading;
   "Select a model to load" when nothing is loaded). Picking a model in the chip's popover loads it (downloading
   first via `AppState.use(_:)`); "Browse other models…" opens `ModelBrowserSheet` (⇧⌘M). Bottom: a 24pt status

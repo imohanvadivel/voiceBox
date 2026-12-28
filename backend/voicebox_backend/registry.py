@@ -6,6 +6,7 @@ Every function here returns plain "Model" dicts shaped exactly as described in C
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 import logging
 import os
@@ -241,7 +242,19 @@ _FORMAT_ONLY_TAGS = {
 PIPELINE_TTS_TYPES = {"musicgen", "musicgen_melody"}
 PIPELINE_ASR_TYPES = {
     "wav2vec2", "wav2vec2-bert", "wav2vec2-conformer", "hubert", "wavlm", "data2vec-audio", "sew", "sew-d",
-    "unispeech", "unispeech-sat", "mctct", "parakeet_ctc", "speech_to_text", "speech-encoder-decoder", "moonshine",
+    "unispeech", "unispeech-sat", "mctct", "speech_to_text", "speech-encoder-decoder", "moonshine",
+}
+
+# Transformers 4.x uses librosa for Parakeet's mel filters. Older VoiceBox
+# environments have it. Keep catalog lookup independent of heavyweight imports.
+_HAS_LIBROSA = importlib.util.find_spec("librosa") is not None
+_PARAKEET_REASON = "Parakeet CTC requires librosa, which isn't installed in this speech engine."
+
+# Repos shared by ID may lack a pipeline tag or model_type. Infer only from
+# known speech heads, never from a base encoder or an arbitrary model name.
+_SPEECH_HEADS = {
+    "VitsModel": "vits", "BarkModel": "bark", "SpeechT5ForTextToSpeech": "speecht5",
+    "WhisperForConditionalGeneration": "whisper",
 }
 
 
@@ -263,7 +276,7 @@ def detect_support(
     lib = (library_name or "").lower() or None
     lower_id = model_id.lower()
     mtype = (model_type or "").lower() or None
-    archs = [a for a in (architectures or [])]
+    archs = [a for a in (architectures or []) if isinstance(a, str)]
 
     def result(task, engine, supported=True, reason=None, experimental=False):
         return {
@@ -273,6 +286,9 @@ def detect_support(
             "unsupported_reason": None if supported else reason,
             "experimental": experimental,
         }
+
+    if not mtype and lib in {None, "transformers"}:
+        mtype = next((_SPEECH_HEADS[a] for a in archs if a in _SPEECH_HEADS), None)
 
     # ---- task
     task: str | None = None
@@ -284,7 +300,7 @@ def detect_support(
         task = TTS
     elif mtype in {"vits", "bark", "speecht5"} and not any("SpeechToText" in a for a in archs):
         task = TTS
-    elif mtype == "whisper" or any("ForCTC" in a or "SpeechToText" in a or "SpeechSeq2Seq" in a for a in archs):
+    elif mtype in {"whisper", "parakeet_ctc"} or any("ForCTC" in a or "SpeechToText" in a or "SpeechSeq2Seq" in a for a in archs):
         task = STT
     elif tag_set & TTS_PIPELINES:
         task = TTS
@@ -342,6 +358,10 @@ def detect_support(
         return result(TTS, None, False, _architecture_reason(mtype, "text-to-speech"))
 
     # STT
+    if "parakeet_ctc" in kinds or "ParakeetForCTC" in archs:
+        if not _HAS_LIBROSA:
+            return result(STT, None, False, _PARAKEET_REASON)
+        return result(STT, "transformers-asr")
     if "whisper" in kinds or (mtype is None and "whisper" in lower_id):
         return result(STT, "whisper")
     if kinds & PIPELINE_ASR_TYPES:
@@ -579,16 +599,20 @@ def _companion_size(model: Model) -> int:
     return total
 
 
+def _local_config(snapshot: Path | None) -> dict[str, Any]:
+    if snapshot is None:
+        return {}
+    try:
+        with (snapshot / "config.json").open() as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def _model_from_local(model_id: str, snapshot: Path | None) -> Model:
     """Best-effort Model for a cached repo that we have no stored metadata for."""
-    cfg: dict[str, Any] = {}
-    if snapshot is not None:
-        cfg_path = snapshot / "config.json"
-        try:
-            with cfg_path.open() as f:
-                cfg = json.load(f)
-        except Exception:  # noqa: BLE001 - missing or unreadable config
-            cfg = {}
+    cfg = _local_config(snapshot)
     det = detect_support(
         model_id,
         library_name="transformers" if cfg.get("model_type") else None,
@@ -638,6 +662,11 @@ def _resolve_known(model_id: str, stored: dict[str, Any] | None, snapshot: Path 
         for k, v in stored.items():
             if k in model:
                 model[k] = v
+        # A reinstall keeps models.json and weights, but can remove librosa.
+        if model["engine"] == "transformers-asr" and not _HAS_LIBROSA:
+            cfg = _local_config(snapshot)
+            if cfg.get("model_type") == "parakeet_ctc" or "ParakeetForCTC" in (cfg.get("architectures") or []):
+                model.update(supported=False, engine=None, unsupported_reason=_PARAKEET_REASON)
         return model
     return _model_from_local(model_id, snapshot)
 
@@ -734,7 +763,9 @@ def get_model(model_id: str, *, allow_network: bool = True) -> Model | None:
     model = _curated_model(model_id)
     if model is None:
         stored = stored_metadata(model_id)
-        if stored:
+        # Incomplete downloads have no reliable local config. Recheck their
+        # architecture on the Hub before offering to resume in a smaller runtime.
+        if stored and (_HAS_LIBROSA or stored.get("engine") != "transformers-asr"):
             model = _resolve_known(model_id, stored, None)
     if model is None and allow_network:
         model = fetch_hub_model(model_id)
@@ -980,7 +1011,24 @@ def catalog(
     limit = max(1, min(int(limit), CATALOG_PAGE_LIMIT))
     installed = installed_map()
     try:
-        models, next_cursor = catalog_page(task, search, sort, supported_only, limit, cursor)
+        deadline = time.monotonic() + _CATALOG_TIMEOUT
+        # An exact repo can be absent from list_models (e.g. a missing pipeline tag).
+        # Preserve normal substring search if the user is still typing an owner/name.
+        if not cursor and search and valid_repo_id(search):
+            exact = _with_deadline(lambda: get_model(search), _CATALOG_TIMEOUT)
+            if exact:
+                # The Hub can resolve an alias or corrected case to a local repo.
+                exact = installed.get(exact["id"], exact)
+                notice = None
+                if not exact["supported"] and (supported_only or exact["task"] != task):
+                    notice = exact["unsupported_reason"] or "This model is not supported."
+                elif exact["task"] != task:
+                    target = "Speech to Text" if exact["task"] == STT else "Text to Speech"
+                    notice = f"Switch to {target} to use this model."
+                return {"models": [] if notice else [exact], "next_cursor": None, "offline": False, "notice": notice}
+
+        models, next_cursor = catalog_page(task, search, sort, supported_only, limit, cursor,
+                                            timeout=max(0.0, deadline - time.monotonic()))
         offline = False
     except CatalogUnavailable as exc:
         log.info("catalog offline: %s", exc)

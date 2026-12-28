@@ -462,19 +462,9 @@ def encode_wav(audio: np.ndarray, sample_rate: int) -> bytes:
 
 
 def _resample(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
-    if orig_sr == target_sr or audio.size == 0:
-        return audio
-    try:
-        import librosa
+    from .engines.base import resample
 
-        return librosa.resample(audio, orig_sr=orig_sr, target_sr=target_sr).astype(np.float32)
-    except Exception:  # noqa: BLE001 - fall back to scipy polyphase
-        from math import gcd
-
-        from scipy.signal import resample_poly
-
-        g = gcd(orig_sr, target_sr)
-        return resample_poly(audio, target_sr // g, orig_sr // g).astype(np.float32)
+    return resample(audio, orig_sr, target_sr)
 
 
 def _to_mono(audio: Any) -> np.ndarray:
@@ -567,8 +557,7 @@ async def tts(req: TTSRequest) -> Response:
 
 def _convert_with_tool(src: str) -> tuple[np.ndarray, int] | None:
     """Decode with macOS `afconvert` (always present; handles m4a/aac/alac/caf/mp3) or
-    `ffmpeg` if installed. libsndfile can't read MP4 containers and librosa no longer
-    falls back to audioread."""
+    `ffmpeg` if installed. libsndfile can't read MP4 containers."""
     import subprocess
 
     import soundfile as sf

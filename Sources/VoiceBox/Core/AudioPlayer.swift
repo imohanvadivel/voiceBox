@@ -19,18 +19,14 @@ final class AudioPlayer: NSObject, ObservableObject {
     /// Not published (see `PlaybackClock`).
     var currentTime: TimeInterval { clock.currentTime }
     @Published private(set) var duration: TimeInterval = 0
-    /// Downsampled amplitudes (0...1) of the currently loaded file.
-    @Published private(set) var samples: [Float] = []
     @Published var rate: Float = 1.0 {
         didSet { player?.rate = rate }
     }
 
     private var player: AVAudioPlayer?
     private var timer: Timer?
-    private var sampleTask: Task<Void, Never>?
 
     deinit {
-        sampleTask?.cancel()
         timer?.invalidate()
         player?.delegate = nil
         player?.stop()
@@ -61,13 +57,6 @@ final class AudioPlayer: NSObject, ObservableObject {
             currentURL = url
             duration = p.duration
             clock.currentTime = 0
-            samples = []
-            sampleTask = Task { [weak self] in
-                let s = await Self.loadSamples(url: url, count: 160)
-                guard !Task.isCancelled, let self, self.isCurrent(url) else { return }
-                self.samples = s
-                self.sampleTask = nil
-            }
             return true
         } catch {
             player = nil
@@ -86,7 +75,7 @@ final class AudioPlayer: NSObject, ObservableObject {
     func play() {
         guard let player else { return }
         if player.currentTime >= player.duration - 0.01 { player.currentTime = 0 }
-        player.play()
+        guard player.play() else { return }
         isPlaying = true
         startTimer()
     }
@@ -108,8 +97,6 @@ final class AudioPlayer: NSObject, ObservableObject {
     }
 
     func stop() {
-        sampleTask?.cancel()
-        sampleTask = nil
         player?.delegate = nil
         player?.stop()
         player = nil
@@ -117,7 +104,6 @@ final class AudioPlayer: NSObject, ObservableObject {
         clock.currentTime = 0
         duration = 0
         currentURL = nil
-        samples = []
         stopTimer()
     }
 

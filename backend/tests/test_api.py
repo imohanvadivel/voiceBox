@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import subprocess
 import sys
 import time
 import types
@@ -197,6 +198,48 @@ def test_catalog_offline_fallback(client, env):
     stt = client.get("/models/catalog", params={"task": "stt", "search": "tiny"}).json()["models"]
     assert [m["id"] for m in stt] == ["openai/whisper-tiny"]
     assert client.get("/models/catalog", params={"task": "nope"}).status_code == 400
+
+
+def test_catalog_direct_repo(client, monkeypatch):
+    from voicebox_backend import registry
+
+    def info(repo, **kwargs):
+        return types.SimpleNamespace(id=repo, library_name="transformers",
+                                     config={"architectures": ["VitsModel"]},
+                                     tags=["custom_code"] if repo == "org/custom" else [])
+
+    monkeypatch.setattr(registry, "_hub_api", lambda: types.SimpleNamespace(model_info=info))
+    params = {"task": "tts", "search": "org/voice", "supported_only": True}
+    result = client.get("/models/catalog", params=params).json()
+    assert result["next_cursor"] is None and result["models"][0]["engine"] == "vits"
+    other = client.get("/models/catalog", params={**params, "task": "stt"}).json()
+    assert not other["models"] and "Text to Speech" in other["notice"]
+    custom = client.get("/models/catalog", params={**params, "search": "org/custom"}).json()
+    assert not custom["models"] and "custom model code" in custom["notice"]
+    mismatch = client.get("/models/catalog", params={"task": "stt", "search": "org/custom",
+                                                    "supported_only": False}).json()
+    assert not mismatch["models"] and "custom model code" in mismatch["notice"]
+    local = client.get("/models/catalog", params={**params, "search": "openai/whisper-tiny", "task": "stt"}).json()
+    assert local["models"][0]["engine"] == "whisper"
+
+
+def test_catalog_resolves_alias_and_partial_id(client, monkeypatch, env):
+    from voicebox_backend import registry
+
+    fake_install(env.hub, "org/voice", {"config.json": b'{"model_type":"vits"}', "model.safetensors": b"z"})
+
+    def info(repo, **kwargs):
+        if repo == "org/old-name":
+            return _row("org/voice")
+        raise LookupError(repo)
+
+    hub = types.SimpleNamespace(model_info=info, list_models=lambda **kwargs: iter([_row("org/voice")]))
+    monkeypatch.setattr(registry, "_hub_api", lambda: hub)
+    registry.clear_caches()
+    for search in ["org/old-name", "org/voi"]:
+        result = client.get("/models/catalog", params={"task": "tts", "search": search}).json()
+        assert not result["offline"] and result["models"][0]["id"] == "org/voice"
+        assert result["models"][0]["installed"]
 
 
 def test_catalog_online_annotates(client, monkeypatch):
@@ -409,6 +452,30 @@ def test_catalog_later_page_offline_keeps_cursor(client, monkeypatch):
     assert body["offline"] is True and body["models"] == [] and body["next_cursor"] == first["next_cursor"]
 
 
+def test_parakeet_after_reinstall(client, env, monkeypatch):
+    from voicebox_backend import registry
+
+    repo = "org/ctc"
+    info = _row(repo, tags=("transformers", "parakeet_ctc"), pipeline_tag="automatic-speech-recognition")
+    info.config = {"model_type": "parakeet_ctc", "architectures": ["ParakeetForCTC"]}
+    monkeypatch.setattr(registry, "_HAS_LIBROSA", True)
+    model = registry.model_from_hub_info(info)
+    assert model["supported"] and model["engine"] == "transformers-asr"
+    fake_install(env.hub, repo, {"config.json": b'{"model_type":"parakeet_ctc"}', "model.safetensors": b"z"})
+    registry.save_metadata(model, complete=True)
+    assert registry.get_model(repo)["supported"]
+
+    monkeypatch.setattr(registry, "_HAS_LIBROSA", False)
+    assert not registry.detect_support(repo, model_type="parakeet_ctc")["supported"]
+    assert not registry.model_from_hub_info(info)["supported"]
+    local = registry.get_model(repo)
+    assert local["installed"] and not local["supported"] and "librosa" in local["unsupported_reason"]
+    body = client.get("/models/catalog", params={"task": "stt", "search": repo, "supported_only": True}).json()
+    assert body["models"] == [] and "librosa" in body["notice"]
+    assert registry.detect_support("org/voice", library_name="transformers",
+                                   architectures=["Wav2Vec2ForCTC"])["supported"] is False
+
+
 def test_detect_support_rules():
     from voicebox_backend.registry import detect_support
 
@@ -461,6 +528,18 @@ def test_chunk_text():
     assert all(len(c) <= 400 for c in chunks) and "".join(chunks) == "A" * 1000
     many = chunk_text("One. Two! Three? " * 100, max_chars=50)
     assert all(len(c) <= 50 for c in many)
+
+
+@pytest.mark.skipif(not Path("/usr/bin/afconvert").exists(), reason="macOS audio conversion")
+def test_decode_m4a(tmp_path):
+    from voicebox_backend.server import decode_audio
+
+    source, target = tmp_path / "tone.wav", tmp_path / "tone.m4a"
+    source.write_bytes(wav_bytes())
+    subprocess.run(["/usr/bin/afconvert", "-f", "m4af", "-d", "aac", source, target], check=True)
+    audio = decode_audio(target.read_bytes(), target.name)
+    assert audio.ndim == 1 and audio.dtype == np.float32
+    assert abs(len(audio) - 8000) < 800 and np.abs(audio).max() > 0.01
 
 
 def test_stt(client, env):

@@ -1,52 +1,53 @@
+import AppKit
 import SwiftUI
 
-/// Shared frame for the onboarding screens: a fixed-width column centered in the window.
-///
-/// Only `main` is centered. `below` (e.g. an expandable log) hangs underneath it, so opening it
-/// grows the column downward instead of pushing everything above it up. Short windows scroll.
+/// Anchor both steps to the same top edge from the very first layout pass. The installer
+/// can grow downwards (including its log) without recentering the title or the buttons.
 struct OnboardingLayout<Main: View, Below: View>: View {
-    var width: CGFloat = 440
     @ViewBuilder let main: Main
     @ViewBuilder let below: Below
-
-    @State private var mainHeight: CGFloat = 0
 
     var body: some View {
         GeometryReader { viewport in
             ScrollView {
                 VStack(spacing: Theme.Spacing.sm) {
                     main
-                        .background(GeometryReader { geo in
-                            Color.clear.preference(key: MainHeightKey.self, value: geo.size.height)
-                        })
                     below
                 }
-                .frame(maxWidth: width)
+                .frame(maxWidth: 460)
                 .padding(.horizontal, Theme.Spacing.screen)
-                .padding(.top, max(Theme.Spacing.xxl, (viewport.size.height - mainHeight) / 2))
+                .padding(.top, max(Theme.Spacing.xxl, (viewport.size.height - 392) / 2))
                 .padding(.bottom, Theme.Spacing.xxl)
                 .frame(maxWidth: .infinity)
             }
             .scrollBounceBehavior(.basedOnSize)
         }
-        .onPreferenceChange(MainHeightKey.self) { height in
-            // The first measurement places the column; later ones (a new stage) glide to the new center.
-            if mainHeight == 0 {
-                mainHeight = height
-            } else if height != mainHeight {
-                withAnimation(Theme.Animation.standard) { mainHeight = height }
-            }
-        }
     }
 }
 
 extension OnboardingLayout where Below == EmptyView {
-    init(width: CGFloat = 440, @ViewBuilder main: () -> Main) {
-        self.init(width: width, main: main, below: { EmptyView() })
+    init(@ViewBuilder main: () -> Main) {
+        self.init(main: main, below: { EmptyView() })
     }
 }
 
-private struct MainHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+struct OnboardingHeader: View {
+    let title: String
+    let message: String
+
+    var body: some View {
+        VStack(spacing: Theme.Spacing.sm) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: 80, height: 80)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.system(size: 23, weight: .semibold))
+            Text(message)
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.Surface.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .multilineTextAlignment(.center)
+    }
 }

@@ -108,6 +108,8 @@ private struct ModelsSettingsTab: View {
     @AppStorage(SettingsKey.hfToken) private var hfToken = ""
     @State private var tokenDraft = ""
     @State private var tokenSaved = false
+    @State private var serviceBytes: Int64?
+    @State private var historyBytes: Int64?
 
     var body: some View {
         Form {
@@ -123,7 +125,7 @@ private struct ModelsSettingsTab: View {
             }
 
             Section {
-                LabeledContent("Location") {
+                LabeledContent("Model location") {
                     HStack(spacing: Theme.Spacing.sm) {
                         Text(abbreviatedPath(storagePath))
                             .font(Theme.Dense.mono)
@@ -139,8 +141,11 @@ private struct ModelsSettingsTab: View {
                     Text(app.storage.map { formatBytes($0.totalBytes) } ?? (app.isBackendReady ? "Calculating…" : "—"))
                         .monospacedDigit()
                 }
-                LabeledContent("Installed models") {
-                    Text("\(app.installedModels.count)").monospacedDigit()
+                LabeledContent("Speech engine and cache") {
+                    Text(serviceBytes.map { formatBytes($0) } ?? "Calculating…").monospacedDigit()
+                }
+                LabeledContent("History") {
+                    Text(historyBytes.map { formatBytes($0) } ?? "Calculating…").monospacedDigit()
                 }
                 if let free = app.storage?.diskFreeBytes {
                     LabeledContent("Free disk space") {
@@ -187,8 +192,8 @@ private struct ModelsSettingsTab: View {
                 Text("Hugging Face")
             } footer: {
                 HStack(spacing: 4) {
-                    Text("Optional. Needed only for gated models. Stored locally;")
-                    Link("create a token", destination: URL(string: "https://huggingface.co/settings/tokens")!)
+                    Text("Optional. Stored locally for Hub requests.")
+                    Link("Create a token", destination: URL(string: "https://huggingface.co/settings/tokens")!)
                 }
                 .settingsFootnote()
             }
@@ -197,6 +202,29 @@ private struct ModelsSettingsTab: View {
         .denseSettingsForm()
         .onAppear { tokenDraft = hfToken }
         .task { await app.refreshStorage() }
+        .task(id: backend.isSettingUp) {
+            // Only walk the runtime when Settings is visible, away from the main thread.
+            let worker = Task.detached(priority: .utility) {
+                let service = Self.allocatedBytes(in: AppPaths.venv) + Self.allocatedBytes(in: AppPaths.pycache)
+                return (service, Self.allocatedBytes(in: AppPaths.history))
+            }
+            let bytes = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            if !Task.isCancelled { (serviceBytes, historyBytes) = bytes }
+        }
+    }
+
+    nonisolated private static func allocatedBytes(in directory: URL) -> Int64 {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .totalFileAllocatedSizeKey]
+        guard let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: Array(keys)) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let file as URL in files {
+            if Task.isCancelled { break }
+            guard let values = try? file.resourceValues(forKeys: keys), values.isRegularFile == true else { continue }
+            total += Int64(values.totalFileAllocatedSize ?? 0)
+        }
+        return total
     }
 
     @ViewBuilder
@@ -320,7 +348,7 @@ private struct ServiceSettingsTab: View {
             } header: {
                 Text("Installation")
             } footer: {
-                Text("Reinstalling removes the service and downloads it again (a few GB). Downloaded models are kept.")
+                Text("Reinstalling replaces the speech engine and its cache (about 1 GB). Your models and history are kept.")
                     .settingsFootnote()
             }
         }
@@ -373,15 +401,7 @@ private struct ServiceSettingsTab: View {
     }
 
     private func reinstall() {
-        run {
-            do {
-                if backend.isInstalled { try await backend.removeEnvironment() }
-                // Open the main window so the user sees SetupView's progress.
-                await backend.runSetup()
-            } catch {
-                app.report(error, context: "Couldn't remove the local LLM service")
-            }
-        }
+        run { await backend.runSetup(reinstall: true) }
     }
 }
 

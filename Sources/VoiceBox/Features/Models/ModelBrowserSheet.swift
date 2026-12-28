@@ -11,6 +11,7 @@ struct ModelBrowserSheet: View {
     @EnvironmentObject private var app: AppState
     @ObservedObject private var browser = ModelCatalogBrowser.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State var task: ModelTask
     @FocusState private var searchFocused: Bool
@@ -81,8 +82,7 @@ struct ModelBrowserSheet: View {
             }
             HStack(spacing: Theme.Spacing.sm) {
                 TextField("Search Hugging Face", text: $browser.search,
-                          prompt: Text(task == .tts ? "Search Hugging Face, e.g. mms-tts, bark, speecht5"
-                                                    : "Search Hugging Face, e.g. whisper, wav2vec2"))
+                          prompt: Text("Search Hugging Face or paste a model ID or link"))
                     .textFieldStyle(.compact(systemImage: "magnifyingglass"))
                     .focused($searchFocused)
                     .onSubmit { browser.reload(task: task, app: app) }
@@ -139,7 +139,7 @@ struct ModelBrowserSheet: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .opacity(browser.isLoading ? 0.6 : 1)
-            .animation(Theme.Animation.quick, value: browser.isLoading)
+            .animation(reduceMotion ? nil : Theme.Animation.quick, value: browser.isLoading)
         }
     }
 
@@ -189,6 +189,12 @@ struct ModelBrowserSheet: View {
                 ProgressView().controlSize(.mini)
                 Text("Searching Hugging Face…").foregroundStyle(Theme.Surface.textSecondary)
             }
+        } else if let notice = browser.notice, browser.errorMessage == nil {
+            VStack(spacing: Theme.Spacing.sm) {
+                Text(browser.shownQuery?.search ?? "").font(Theme.Dense.uiMedium)
+                Text(notice).foregroundStyle(Theme.Surface.textSecondary)
+            }
+            .multilineTextAlignment(.center)
         } else if browser.errorMessage == nil {
             VStack(spacing: Theme.Spacing.xs) {
                 Text(browser.trimmedSearch.isEmpty ? "No models found"

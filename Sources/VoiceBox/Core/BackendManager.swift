@@ -41,8 +41,6 @@ enum BackendStatus: Equatable, Sendable {
 /// Locates, installs, launches and supervises the Python backend process.
 @MainActor
 final class BackendManager: ObservableObject {
-    static let defaultPort = 47860
-
     @Published private(set) var status: BackendStatus
     @Published private(set) var port: Int?
     @Published private(set) var health: HealthInfo?
@@ -73,7 +71,7 @@ final class BackendManager: ObservableObject {
     init(api: APIClient = APIClient(), loginService: (any LoginServiceControlling)? = nil) {
         self.api = api
         self.loginService = loginService ?? LoginService()
-        self.status = FileManager.default.isExecutableFile(atPath: AppPaths.python.path) ? .stopped : .notInstalled
+        self.status = Self.environmentReady ? .stopped : .notInstalled
         refreshLoginStatus()
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
@@ -105,8 +103,14 @@ final class BackendManager: ObservableObject {
 
     // MARK: - Discovery
 
-    /// Python environment exists.
-    var isInstalled: Bool { FileManager.default.isExecutableFile(atPath: AppPaths.python.path) }
+    /// uv creates the interpreter well before the libraries finish installing. A cancelled
+    /// setup must still offer Resume on the next launch, including after a force quit.
+    private static var environmentReady: Bool {
+        FileManager.default.isExecutableFile(atPath: AppPaths.python.path)
+            && !FileManager.default.fileExists(atPath: AppPaths.incompleteSetup.path)
+    }
+
+    var isInstalled: Bool { Self.environmentReady }
 
     var logFileURL: URL { AppPaths.backendLog }
 
@@ -205,6 +209,7 @@ final class BackendManager: ObservableObject {
 
     /// Starts the backend if installed and not already running/starting.
     func startIfNeeded() {
+        guard !isSettingUp else { return }
         guard isInstalled else { status = .notInstalled; return }
         if status.isReady || process?.isRunning == true || startTask != nil { return }
         status = .starting
@@ -320,17 +325,14 @@ final class BackendManager: ObservableObject {
         recentOutput = []
         intentionalStop = false
 
-        let chosenPort = Self.findFreePort(preferred: Self.defaultPort)
-        port = chosenPort
-        api.baseURL = URL(string: "http://127.0.0.1:\(chosenPort)")
-
         AppPaths.ensureDirectory(AppPaths.hfCache)
         openLog()
-        writeLog("\n===== VoiceBox backend starting \(Date()) on port \(chosenPort) =====\n")
+        writeLog("\n===== VoiceBox backend starting \(Date()) =====\n")
 
         let proc = Process()
         proc.executableURL = AppPaths.python
-        proc.arguments = ["-u", "-m", "voicebox_backend.server", "--port", String(chosenPort)]
+        // Assign at bind time so simultaneous launches never race for a preselected port.
+        proc.arguments = ["-u", "-m", "voicebox_backend.server", "--port", "0"]
         proc.currentDirectoryURL = backendDir
         proc.environment = Self.backendEnvironment(backendDir: backendDir)
 
@@ -362,21 +364,17 @@ final class BackendManager: ObservableObject {
         }
         process = proc
 
-        // Wait for either the READY line or a successful /health, up to 60s.
+        // Both launch modes publish service.json before announcing readiness.
         let deadline = Date().addingTimeInterval(60)
         while Date() < deadline {
-            if Task.isCancelled { return }
-            guard proc.isRunning else { return } // termination handler reports failure
-            if let info = try? await api.health(timeout: 1.5), info.status == "ok" {
-                health = info
-                status = .ready
-                connectedInstanceID = info.instanceId
-                startMonitoring()
-                writeLog("===== backend ready (device: \(info.device ?? "?")) =====\n")
+            guard !Task.isCancelled, proc.isRunning, process === proc else { return }
+            if await connectToRunningService(ownedBy: proc) {
+                writeLog("===== backend ready (port: \(port ?? 0), device: \(health?.device ?? "?")) =====\n")
                 return
             }
-            try? await Task.sleep(nanoseconds: 400_000_000)
+            try? await Task.sleep(for: .milliseconds(100))
         }
+        guard !Task.isCancelled, proc.isRunning, process === proc else { return }
         status = .failed("The service didn't start within 60 seconds. Choose Local LLM Service → Show Service Log for details.")
         // Keep this message instead of the generic "exited unexpectedly" from the termination handler.
         intentionalStop = true
@@ -389,18 +387,6 @@ final class BackendManager: ObservableObject {
             let s = String(line)
             recentOutput.append(s)
             if recentOutput.count > 40 { recentOutput.removeFirst(recentOutput.count - 40) }
-            if s.contains("VOICEBOX_READY"), status == .starting {
-                // Health poll will confirm promptly; kick one now for snappier startup.
-                Task { [weak self] in
-                    guard let self, let info = try? await self.api.health(timeout: 2), info.status == "ok" else { return }
-                    if self.status == .starting {
-                        self.health = info
-                        self.connectedInstanceID = info.instanceId
-                        self.status = .ready
-                        self.startMonitoring()
-                    }
-                }
-            }
         }
     }
 
@@ -417,12 +403,14 @@ final class BackendManager: ObservableObject {
 
     /// Verify discovery against /health; never adopt a different server on a reused port.
     @discardableResult
-    private func connectToRunningService() async -> Bool {
+    private func connectToRunningService(ownedBy child: Process? = nil) async -> Bool {
         guard let runtime = ServiceRuntime.read() else { return false }
+        if let child, runtime.background || runtime.pid != child.processIdentifier { return false }
         let discoveredAPI = APIClient(baseURL: URL(string: "http://127.0.0.1:\(runtime.port)"))
         guard let info = try? await discoveredAPI.health(timeout: 1.5),
               !Task.isCancelled, info.status == "ok", info.instanceId == runtime.instanceId,
               info.background == runtime.background else { return false }
+        if let child, !child.isRunning || process !== child { return false }
         port = runtime.port
         api.baseURL = discoveredAPI.baseURL
         health = info
@@ -528,7 +516,7 @@ final class BackendManager: ObservableObject {
     /// Runs `backend/setup_env.sh <venv>` streaming output into `setupLog` and `status`.
     /// Returns true on success. On success the backend is started automatically.
     @discardableResult
-    func runSetup() async -> Bool {
+    func runSetup(reinstall: Bool = false) async -> Bool {
         guard !isSettingUp else { return false }
         guard let backendDir = backendDirectory else {
             status = .failed("Couldn't find the service files inside VoiceBox. Reinstall the app.")
@@ -539,17 +527,32 @@ final class BackendManager: ObservableObject {
             status = .failed("Setup script is missing at \(script.path).")
             return false
         }
-        if process?.isRunning == true || isBackgroundService { await stop() }
-
         isSettingUp = true
         setupLog = []
-        status = .installing(log: "Preparing…")
+        if reinstall || process?.isRunning == true || isBackgroundService {
+            await stop()
+            guard status == .stopped || status == .notInstalled else {
+                isSettingUp = false
+                return false
+            }
+        }
+
+        do {
+            try Data().write(to: AppPaths.incompleteSetup, options: .atomic)
+        } catch {
+            isSettingUp = false
+            status = .failed("Couldn’t prepare setup. \(error.localizedDescription)")
+            return false
+        }
+        let firstStep = reinstall ? "Removing old service files…" : "Preparing…"
+        setupLog = [firstStep]
+        status = .installing(log: firstStep)
         openLog()
         writeLog("\n===== setup started \(Date()) =====\n")
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/bash")
-        proc.arguments = [script.path, AppPaths.venv.path]
+        proc.arguments = [script.path, AppPaths.venv.path] + (reinstall ? ["--reinstall"] : [])
         proc.currentDirectoryURL = backendDir
         proc.environment = Self.backendEnvironment(backendDir: backendDir)
         let pipe = Pipe()
@@ -599,7 +602,13 @@ final class BackendManager: ObservableObject {
         isSettingUp = false
         writeLog("===== setup finished with code \(exitCode) =====\n")
 
-        if exitCode == 0 && isInstalled {
+        if exitCode == 0 && FileManager.default.isExecutableFile(atPath: AppPaths.python.path) {
+            do {
+                try FileManager.default.removeItem(at: AppPaths.incompleteSetup)
+            } catch {
+                status = .failed("Couldn’t finish setup. \(error.localizedDescription)")
+                return false
+            }
             setupLog.append("Environment ready. Starting service…")
             status = .stopped
             await start()
@@ -612,6 +621,8 @@ final class BackendManager: ObservableObject {
             return false
         }
     }
+
+    var canCancelSetup: Bool { setupProcess?.isRunning == true }
 
     func cancelSetup() {
         guard let setup = setupProcess, setup.isRunning else { return }
@@ -633,18 +644,6 @@ final class BackendManager: ObservableObject {
 
     nonisolated private static func killProcessGroup(of proc: Process) {
         signalProcessGroup(of: proc, SIGKILL)
-    }
-
-    /// Removes the Python environment (used for "Reinstall service").
-    func removeEnvironment() async throws {
-        await stop()
-        guard status == .stopped || status == .notInstalled else {
-            throw ServiceError("The service must be stopped before reinstalling its environment.")
-        }
-        if FileManager.default.fileExists(atPath: AppPaths.venv.path) {
-            try FileManager.default.removeItem(at: AppPaths.venv)
-        }
-        status = .notInstalled
     }
 
     private func setupLogFailureHint() {
@@ -701,54 +700,6 @@ final class BackendManager: ObservableObject {
     private func writeLog(_ text: String) {
         guard let data = text.data(using: .utf8) else { return }
         try? logHandle?.write(contentsOf: data)
-    }
-
-    /// Returns `preferred` if it can be bound on 127.0.0.1, else an OS-assigned free port.
-    nonisolated static func findFreePort(preferred: Int) -> Int {
-        if canBind(port: preferred) { return preferred }
-        for candidate in (preferred + 1)...(preferred + 20) where canBind(port: candidate) { return candidate }
-        return osAssignedPort() ?? preferred
-    }
-
-    private nonisolated static func makeAddress(port: Int) -> sockaddr_in {
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(UInt16(port).bigEndian)
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        return addr
-    }
-
-    private nonisolated static func canBind(port: Int) -> Bool {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
-        var addr = makeAddress(port: port)
-        let result = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        return result == 0
-    }
-
-    private nonisolated static func osAssignedPort() -> Int? {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        var addr = makeAddress(port: 0)
-        let bound = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bound == 0 else { return nil }
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let ok = withUnsafeMutablePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) }
-        }
-        guard ok == 0 else { return nil }
-        return Int(UInt16(bigEndian: addr.sin_port))
     }
 }
 

@@ -83,9 +83,25 @@ def test_audio_helpers():
     assert mono.shape == (10,) and mono.dtype == np.float32
     assert np.all(np.abs(mono) <= 1.0)
     tone = np.sin(np.linspace(0, 2000 * np.pi, 24000)).astype(np.float32)
-    faster = base.apply_speed(tone, 1.5)
-    assert abs(faster.size - 16000) < 600
+    for speed in (0.5, 1.5, 2.0):
+        stretched = base.apply_speed(tone, speed)
+        assert stretched.size == round(tone.size / speed)
+        assert stretched.dtype == np.float32 and np.isfinite(stretched).all()
+        peak_hz = np.argmax(np.abs(np.fft.rfft(stretched))) * 24000 / stretched.size
+        assert abs(peak_hz - 1000) < 3
+    downsampled = base.resample(tone, 24000, 16000)
+    assert downsampled.shape == (16000,) and downsampled.dtype == np.float32
+    assert np.argmax(np.abs(np.fft.rfft(downsampled))) == 1000
     assert base.apply_speed(tone, 1.0) is tone
+
+
+@pytest.mark.parametrize("frames,speed", [(69, 1.15), (84, 1.4), (42, 0.7)])
+def test_speed_at_fractional_frame_boundary(frames, speed):
+    tone = np.sin(np.arange((frames - 1) * 512) * 2 * np.pi * 440 / 16000).astype(np.float32)
+    stretched = base.apply_speed(tone, speed)
+    assert stretched.size == round(tone.size / speed)
+    peak_hz = np.argmax(np.abs(np.fft.rfft(stretched))) * 16000 / stretched.size
+    assert abs(peak_hz - 440) < 3
 
 
 def test_merge_words():

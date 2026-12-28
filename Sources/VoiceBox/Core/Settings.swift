@@ -19,6 +19,7 @@ enum AppPaths {
     }()
 
     static var venv: URL { appSupport.appendingPathComponent("venv", isDirectory: true) }
+    static var incompleteSetup: URL { appSupport.appendingPathComponent(".setup-incomplete") }
     static var python: URL { venv.appendingPathComponent("bin/python") }
     static var hfCache: URL { appSupport.appendingPathComponent("hf-cache", isDirectory: true) }
     static var history: URL {

@@ -6,7 +6,7 @@ VOICEBOX_RESOURCES="$(cd "$(dirname "$0")" && pwd)"
 VOICEBOX_SUPPORT="${VOICEBOX_APP_SUPPORT:-$HOME/Library/Application Support/VoiceBox}"
 mkdir -p "$VOICEBOX_SUPPORT"
 # A missing environment is repaired from the app; don't retry continuously at login.
-[ -x "$VOICEBOX_SUPPORT/venv/bin/python" ] || exit 0
+[ -x "$VOICEBOX_SUPPORT/venv/bin/python" ] && [ ! -e "$VOICEBOX_SUPPORT/.setup-incomplete" ] || exit 0
 
 export VOICEBOX_APP_SUPPORT="$VOICEBOX_SUPPORT"
 export VOICEBOX_BACKGROUND_SERVICE=1

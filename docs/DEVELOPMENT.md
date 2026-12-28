@@ -21,6 +21,7 @@ A SwiftUI app that talks to a local Python service. For the full API, see [`CONT
 | `make test-service` | Check app/background service transitions with isolated storage; no login registration |
 | `make test-memory` | Repeated session deallocation, cancellation, editor teardown and waveform peak-RSS checks |
 | `scripts/test_workspace.sh` | Logic checks for the workspace UI; no service, models or microphone |
+| `scripts/test_setup.sh` | Check interrupted reinstall and automatic repair in temporary storage (downloads dependencies on a cold cache) |
 | `make clean`        | Remove `.build/`, `build/` and Python caches                          |
 
 ## Toolchain note (macOS 27 SDK)
@@ -56,11 +57,10 @@ directly without Xcode, set that `SDKROOT` yourself.
             venv/  hf-cache/ (HF_HOME, all weights)  history/  models.json  backend.log
 ```
 
-- The app picks a free port (starting at 47860), launches
-  `venv/bin/python -m voicebox_backend.server --port N`, waits for `VOICEBOX_READY port=N` and
-  `GET /health`, then talks JSON over localhost. The server binds to `127.0.0.1` only.
-- With login startup enabled, macOS launches the bundled service on an OS-assigned port instead.
-  `service.json` records the port and instance identity, verified against `/health` before connecting.
+- The app launches `venv/bin/python -m voicebox_backend.server --port 0`. The OS assigns
+  a free port on `127.0.0.1`. With login startup enabled macOS launches the service instead.
+  Both modes publish `service.json` with the port, PID and instance ID. The app verifies the
+  identity against `GET /health` and checks the PID for processes it starts.
   A process-lifetime file lock prevents the login agent and app from running duplicate services.
 - The backend sources live in `VoiceBox.app/Contents/Resources/backend` (or `./backend` in
   development; override with `VOICEBOX_BACKEND_DIR`). The Python environment is created at first launch,
@@ -99,9 +99,24 @@ macOS leak scan of the disposable test executable.
 | STT  | `whisper`          | `openai/whisper-{tiny,base,small,large-v3-turbo}`, `distil-whisper/*` | `whisper-small` is the default; auto language detection |
 | STT  | `transformers-asr` | wav2vec2 / other CTC & seq2seq ASR repos                             | via `pipeline("automatic-speech-recognition")` |
 
-Not supported (shown greyed out with a reason in the catalog): GGUF / ONNX-only / MLX-only repos,
-Coqui `TTS`-library checkpoints (e.g. XTTS), other non-`transformers` libraries without a dedicated
-engine, and gated repos (unless you add a Hugging Face token in Settings).
+The catalog filters by task and supported architecture. Paste an exact Hub model ID or model link
+to check a repo directly, including repos missing from the task listing. VoiceBox reports a reason for
+unsupported formats and architectures. GGUF, ONNX-only and MLX-only weights, gated models, repos that
+require remote code, and libraries without an engine (such as Coqui XTTS) are excluded.
+
+Parakeet CTC needs the optional `librosa` package for its mel filters. VoiceBox checks for it
+at service startup. Older environments with this package retain support. A fresh setup or
+reinstall leaves it out to save space. Previously downloaded weights stay on disk.
+
+## Runtime storage
+
+A fresh installation uses about 1 GB for the Python environment and bytecode cache, plus the chosen
+models and saved takes. Shared uv downloads and managed Python installations are separate. The service
+uses SoXR for high-quality resampling and a PyTorch phase vocoder when an engine lacks native speed
+control. Existing environments continue to work. To remove dependencies from older versions, use
+Settings → Local LLM Service → Reinstall Service in the updated app. This replaces the environment
+and its bytecode cache while keeping models and history. Older builds that depend on librosa need
+their original runtime.
 
 ## Adding a new engine
 

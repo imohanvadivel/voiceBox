@@ -58,7 +58,7 @@ enum TranscribeAudioConverter {
     }
 
     /// Converts `input` to 16 kHz mono WAV off the main thread. Formats Core Audio can't decode (e.g. Ogg Vorbis)
-    /// are passed through untouched so the backend (soundfile/librosa) can try decoding them.
+    /// are passed through untouched so the backend (soundfile) can try decoding them.
     static func prepare(_ input: URL) async throws -> Output {
         let worker = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()

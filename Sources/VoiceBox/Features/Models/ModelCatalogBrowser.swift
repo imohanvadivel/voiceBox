@@ -48,6 +48,7 @@ final class ModelCatalogBrowser: ObservableObject {
     /// A further page is in flight.
     @Published private(set) var isLoadingMore = false
     @Published private(set) var isOffline = false
+    @Published private(set) var notice: String?
     /// First-page failure.
     @Published private(set) var errorMessage: String?
     /// Next-page failure; the list stays and offers a retry row.
@@ -58,6 +59,7 @@ final class ModelCatalogBrowser: ObservableObject {
     @Published private(set) var nextCursor: String?
 
     private var requestedQuery: Query?
+    private var serviceInstanceID: String?
     /// Loaded pages per query, so switching tasks back and forth doesn't refetch.
     private var cache = BoundedCache<Query, Snapshot>(capacity: 16)
     private var inFlight: Task<Void, Never>?
@@ -67,6 +69,7 @@ final class ModelCatalogBrowser: ObservableObject {
         var nextCursor: String?
         var offline: Bool
         var date: Date
+        var notice: String?
     }
 
     init() {}
@@ -74,6 +77,27 @@ final class ModelCatalogBrowser: ObservableObject {
     deinit { inFlight?.cancel() }
 
     var trimmedSearch: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// Keep URL query strings, fragments and file paths out of the Hub search.
+    static func searchTerm(_ input: String) -> String? {
+        let hosts = ["huggingface.co", "www.huggingface.co", "hf.co"]
+        let bareLink = hosts.contains { input.lowercased().hasPrefix($0 + "/") }
+        if !bareLink && !input.contains("://") {
+            // A bare ID or prefix has one slash and a Hub owner, never a host or directory tree.
+            guard !input.contains("\\") else { return nil }
+            if input.contains("/") {
+                guard input.range(of: #"^[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9_.-]*$"#,
+                                  options: .regularExpression) != nil else { return nil }
+            }
+            return input
+        }
+        guard let url = URLComponents(string: bareLink ? "https://" + input : input),
+              let host = url.host?.lowercased(), hosts.contains(host),
+              let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) else { return nil }
+        let parts = url.path.split(separator: "/")
+        guard parts.count >= 2, !["datasets", "spaces", "collections"].contains(parts[0]) else { return nil }
+        return parts.prefix(2).joined(separator: "/")
+    }
 
     /// True when another page exists for the shown query.
     var hasMore: Bool { nextCursor != nil && !isOffline }
@@ -84,7 +108,25 @@ final class ModelCatalogBrowser: ObservableObject {
     ///   - force: bypass the local cache and the "same query" check.
     func reload(task: ModelTask, app: AppState, debounce: Bool = false, force: Bool = false) {
         guard app.isBackendReady else { return }
-        let query = Query(task: task, search: trimmedSearch, sort: sort, supportedOnly: supportedOnly)
+        // Reinstalling the service can change which model families it can run.
+        if serviceInstanceID != app.backend.health?.instanceId {
+            serviceInstanceID = app.backend.health?.instanceId
+            cache.removeAll()
+            requestedQuery = nil
+            results = []
+            nextCursor = nil
+        }
+        guard let term = Self.searchTerm(trimmedSearch) else {
+            inFlight?.cancel()
+            requestedQuery = nil
+            isLoadingMore = false
+            loadMoreError = nil
+            let query = Query(task: task, search: "", sort: sort, supportedOnly: supportedOnly)
+            show(Snapshot(results: [], nextCursor: nil, offline: false, date: Date(),
+                          notice: "Enter a model name, owner/model ID or Hugging Face model link."), for: query)
+            return
+        }
+        let query = Query(task: task, search: term, sort: sort, supportedOnly: supportedOnly)
 
         if force { cache.removeAll() }
         if !force, query == requestedQuery, errorMessage == nil { return }
@@ -113,7 +155,7 @@ final class ModelCatalogBrowser: ObservableObject {
                 guard let self, !Task.isCancelled, self.requestedQuery == query else { return }
                 app.remember(page.models)
                 let snapshot = Snapshot(results: Self.unique(page.models), nextCursor: page.nextCursor,
-                                        offline: page.offline, date: Date())
+                                        offline: page.offline, date: Date(), notice: page.notice)
                 if !page.offline { self.cache[query] = snapshot }
                 self.show(snapshot, for: query)
             } catch {
@@ -179,6 +221,7 @@ final class ModelCatalogBrowser: ObservableObject {
     }
 
     private func show(_ snapshot: Snapshot, for query: Query) {
+        notice = snapshot.notice
         results = snapshot.results
         nextCursor = snapshot.nextCursor
         isOffline = snapshot.offline

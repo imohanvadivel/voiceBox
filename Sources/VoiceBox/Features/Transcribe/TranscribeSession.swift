@@ -241,10 +241,6 @@ final class TranscribeSession: ObservableObject {
     func loadFile(_ url: URL, player: AudioPlayer, then onReady: (() -> Void)? = nil) {
         guard url.isFileURL else { return }
         let access = ScopedFileAccess(url)
-        guard TranscribeAudioConverter.isSupported(url) || TranscribeAudioConverter.duration(of: url) != nil else {
-            errorMessage = TranscribeAudioConverter.ConversionError.unsupported(url.lastPathComponent).errorDescription
-            return
-        }
         prepareTask?.cancel()
         let runID = UUID()
         prepareRunID = runID

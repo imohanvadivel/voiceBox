@@ -57,13 +57,16 @@ struct ModelsResponse: Codable, Sendable {
     /// Catalog only: cursor of the next page, nil when the listing is exhausted.
     var nextCursor: String?
 
-    private enum CodingKeys: String, CodingKey { case models, offline, nextCursor }
+    var notice: String?
+
+    private enum CodingKeys: String, CodingKey { case models, offline, nextCursor, notice }
 
     /// Decodes rows one by one and drops any the app can't represent (e.g. a stray cache repo the
     /// backend reports with `"task": null`), so one odd entry doesn't fail the whole list.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         offline = try container.decodeIfPresent(Bool.self, forKey: .offline)
+        notice = try container.decodeIfPresent(String.self, forKey: .notice)
         nextCursor = try container.decodeIfPresent(String.self, forKey: .nextCursor)
         var rows = try container.nestedUnkeyedContainer(forKey: .models)
         var decoded: [ModelInfo] = []
@@ -94,6 +97,7 @@ struct CatalogResult: Sendable {
     let offline: Bool
     /// Pass back as `cursor` to fetch the next page; nil when there are no more results.
     var nextCursor: String? = nil
+    var notice: String?
 }
 
 // MARK: - Voices

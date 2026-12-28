@@ -6,21 +6,24 @@ import SwiftUI
 struct SetupView: View {
     @EnvironmentObject private var backend: BackendManager
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showConsole = false
 
     var body: some View {
         OnboardingLayout {
-            VStack(spacing: Theme.Spacing.xxl) {
-                hero
-                switch stage {
-                case .welcome: welcomeContent
-                case .installing: installingContent
-                case .failed(let message): failedContent(message)
+            VStack(spacing: Theme.Spacing.xl) {
+                OnboardingHeader(title: heroTitle, message: heroMessage)
+                ZStack(alignment: .top) {
+                    switch stage {
+                    case .welcome: welcomeContent
+                    case .installing: installingContent
+                    case .failed(let message): failedContent(message)
+                    }
                 }
             }
-            .animation(Theme.Animation.standard, value: stage)
+            .animation(reduceMotion ? nil : Theme.Animation.swap, value: stage)
         } below: {
-            // Outside the centered block, so opening it doesn't move anything above.
+            // Details expand below the installer without moving its controls.
             if showConsole && stage != .welcome {
                 SetupConsole(lines: backend.setupLog)
                     .overlay(alignment: .topTrailing) { copyLogButton.padding(Theme.Spacing.xs) }
@@ -30,7 +33,7 @@ struct SetupView: View {
         .font(Theme.Dense.ui)
         .controlSize(.small)
         .onChange(of: stage) { _, newStage in
-            if case .failed = newStage { withAnimation(Self.consoleAnimation) { showConsole = true } }
+            if case .failed = newStage { withAnimation(reduceMotion ? nil : Self.consoleAnimation) { showConsole = !isCancelled } }
         }
     }
 
@@ -45,44 +48,13 @@ struct SetupView: View {
     private var stage: Stage {
         if backend.isSettingUp { return .installing }
         switch backend.status {
-        case .installing, .starting: return .installing
+        case .installing, .starting, .ready: return .installing
         case .failed(let message): return .failed(message)
         default: return .welcome
         }
     }
 
     // MARK: - Hero
-
-    private var hero: some View {
-        VStack(spacing: Theme.Spacing.md) {
-            Image(systemName: heroSymbol)
-                .font(.system(size: 26, weight: .regular))
-                .foregroundStyle(Color.accentColor)
-                .symbolEffect(.variableColor.iterative, isActive: stage == .installing)
-                .contentTransition(.symbolEffect(.replace))
-                .frame(height: 34)
-                .accessibilityHidden(true)
-            // Title and description read as one unit.
-            VStack(spacing: Theme.Spacing.xs) {
-                Text(heroTitle)
-                    .font(.system(size: 17, weight: .semibold))
-                    .multilineTextAlignment(.center)
-                Text(heroMessage)
-                    .font(Theme.Dense.ui)
-                    .foregroundStyle(Theme.Surface.textSecondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    private var heroSymbol: String {
-        switch stage {
-        case .welcome: return "waveform"
-        case .installing: return "waveform"
-        case .failed: return "exclamationmark.triangle"
-        }
-    }
 
     private var heroTitle: String {
         switch stage {
@@ -95,9 +67,9 @@ struct SetupView: View {
     private var heroMessage: String {
         switch stage {
         case .welcome:
-            return "Natural speech and transcription, running privately on your Mac."
+            return "Turn text into speech or transcribe audio, right on your Mac."
         case .installing:
-            return "This takes a few minutes. You can keep using your Mac in the meantime."
+            return "You can keep using your Mac while setup finishes."
         case .failed:
             return isCancelled
                 ? "No problem. You can pick up where you left off at any time."
@@ -113,39 +85,47 @@ struct SetupView: View {
     // MARK: - Welcome
 
     private var welcomeContent: some View {
-        VStack(spacing: Theme.Spacing.xxl) {
+        VStack(spacing: Theme.Spacing.xl) {
             DensePanel(padding: Theme.Spacing.lg) {
-                VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
-                    FactRow(symbol: "lock.shield", title: "Private by design",
-                            detail: "Models run locally. No accounts, no cloud.")
-                    FactRow(symbol: "bolt", title: "Fast on Apple silicon",
-                            detail: "Uses the Mac's GPU through Metal when available.")
+                VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                    FactRow(symbol: "arrow.down.circle", title: "One-time setup · About 1 GB",
+                            detail: "Install the speech engine, then choose which models to add.")
+                    Hairline()
+                    FactRow(symbol: "lock.shield", title: "Works offline",
+                            detail: "Your audio and text stay on this Mac. No account needed.")
                 }
             }
 
-            Button("Set Up VoiceBox", action: startSetup)
-                .buttonStyle(.compactProminent)
-                .controlSize(.large)
-                .keyboardShortcut(.defaultAction)
-                .help("Install the local LLM service (needs an internet connection)")
+            VStack(spacing: Theme.Spacing.sm) {
+                Button(FileManager.default.fileExists(atPath: AppPaths.incompleteSetup.path) ? "Resume Setup" : "Set Up VoiceBox",
+                       action: startSetup)
+                    .buttonStyle(.compactProminent)
+                    .controlSize(.large)
+                    .keyboardShortcut(.defaultAction)
+                Text("Setup takes a few minutes and needs an internet connection.")
+                    .font(Theme.Dense.small)
+                    .foregroundStyle(Theme.Surface.textSecondary)
+            }
         }
     }
 
     // MARK: - Installing
 
     private var installingContent: some View {
-        VStack(spacing: Theme.Spacing.xl) {
+        let phase = currentPhase
+        return VStack(spacing: Theme.Spacing.xl) {
             DensePanel(padding: Theme.Spacing.lg) {
                 VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
-                    ProgressView(value: progressFraction)
+                    ProgressView(value: progressFraction(phase))
                         .progressViewStyle(.linear)
-                        .animation(Theme.Animation.standard, value: progressFraction)
+                        .animation(reduceMotion ? nil : Theme.Animation.swap, value: phase)
                     VStack(alignment: .leading, spacing: Theme.Spacing.sm + 2) {
-                        ForEach(SetupPhase.allCases) { phase in
-                            PhaseRow(phase: phase, state: state(of: phase))
+                        ForEach(SetupPhase.allCases) { row in
+                            PhaseRow(phase: row, state: row < phase ? .done : row == phase ? .active : .pending)
                         }
                     }
-                    if let line = currentLine {
+                    Group {
+                        let line = currentLine ?? "Preparing…"
                         Text(line)
                             .font(Theme.Dense.mono)
                             .foregroundStyle(Theme.Surface.textSecondary)
@@ -160,7 +140,7 @@ struct SetupView: View {
             HStack {
                 detailsToggle
                 Spacer()
-                if backend.isSettingUp {
+                if backend.canCancelSetup {
                     Button("Cancel Setup", role: .cancel) { backend.cancelSetup() }
                         .buttonStyle(.compact)
                         .help("Stop the installation. You can resume later.")
@@ -194,7 +174,7 @@ struct SetupView: View {
 
     private var detailsToggle: some View {
         Button {
-            withAnimation(Self.consoleAnimation) { showConsole.toggle() }
+            withAnimation(reduceMotion ? nil : Self.consoleAnimation) { showConsole.toggle() }
         } label: {
             HStack(spacing: Theme.Spacing.xs) {
                 Image(systemName: "chevron.right")
@@ -226,24 +206,18 @@ struct SetupView: View {
 
     // MARK: - Progress model
 
-    /// Highest phase reached according to the streamed log.
+    /// Highest phase reached in the current installation attempt.
     private var currentPhase: SetupPhase {
-        if case .starting = backend.status, !backend.isSettingUp { return .startEngine }
+        if backend.status == .starting || backend.status == .ready { return .startEngine }
         var reached = SetupPhase.prepare
         for line in backend.setupLog {
+            if line == "==> Repairing incomplete environment" { reached = .prepare }
             if let phase = SetupPhase.phase(forLine: line), phase > reached { reached = phase }
         }
         return reached
     }
 
-    private func state(of phase: SetupPhase) -> PhaseRow.State {
-        let current = currentPhase
-        if phase < current { return .done }
-        if phase == current { return .active }
-        return .pending
-    }
-
-    private var progressFraction: Double {
+    private func progressFraction(_ currentPhase: SetupPhase) -> Double {
         let phases = SetupPhase.allCases
         guard let index = phases.firstIndex(of: currentPhase) else { return 0 }
         // Each completed phase counts fully; the active one counts half.
@@ -258,7 +232,7 @@ struct SetupView: View {
     // MARK: - Actions
 
     private func startSetup() {
-        withAnimation(Theme.Animation.standard) { showConsole = false }
+        withAnimation(reduceMotion ? nil : Theme.Animation.standard) { showConsole = false }
         // Unstructured task: keeps running after RootView swaps SetupView out once the service is ready.
         Task { @MainActor [backend] in _ = await backend.runSetup() }
     }
@@ -317,12 +291,12 @@ private struct FactRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: Theme.Spacing.md) {
             Image(systemName: symbol)
-                .font(.system(size: 13))
-                .foregroundStyle(Theme.Surface.textSecondary)
-                .frame(width: 18)
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 24, height: 30)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(Theme.Dense.uiMedium)
-                Text(detail).font(Theme.Dense.small).foregroundStyle(Theme.Surface.textSecondary)
+                Text(title).font(.system(size: 13, weight: .semibold))
+                Text(detail).font(Theme.Dense.ui).foregroundStyle(Theme.Surface.textSecondary)
             }
             Spacer(minLength: 0)
         }
@@ -330,6 +304,7 @@ private struct FactRow: View {
 }
 
 private struct PhaseRow: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     enum State { case pending, active, done }
 
     let phase: SetupPhase
@@ -363,7 +338,7 @@ private struct PhaseRow: View {
             Spacer(minLength: 0)
         }
         .font(Theme.Dense.ui)
-        .animation(Theme.Animation.standard, value: state)
+        .animation(reduceMotion ? nil : Theme.Animation.standard, value: state)
         .accessibilityElement(children: .combine)
         .accessibilityValue(state == .done ? "Done" : state == .active ? "In progress" : "Pending")
     }
@@ -371,6 +346,7 @@ private struct PhaseRow: View {
 
 /// Auto-scrolling monospaced log view.
 private struct SetupConsole: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let lines: [String]
 
     var body: some View {
@@ -404,7 +380,7 @@ private struct SetupConsole: View {
 
     private func scrollToEnd(_ proxy: ScrollViewProxy, animated: Bool) {
         guard !lines.isEmpty else { return }
-        if animated {
+        if animated && !reduceMotion {
             withAnimation(.linear(duration: 0.1)) { proxy.scrollTo(lines.count - 1, anchor: .bottom) }
         } else {
             proxy.scrollTo(lines.count - 1, anchor: .bottom)

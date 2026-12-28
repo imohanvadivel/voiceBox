@@ -49,6 +49,7 @@ final class AppState: ObservableObject {
     /// True once the installed-model list has been fetched at least once. Screens use it to avoid
     /// flashing "no model installed" while the first refresh is still in flight.
     @Published private(set) var hasLoadedInstalledModels = false
+    @Published private(set) var initialModelCheckFailed = false
     /// The task shown on the single-page workspace (persisted).
     @Published var selectedTask: WorkspaceTask {
         didSet {
@@ -196,6 +197,7 @@ final class AppState: ObservableObject {
             installedModels = try await api.installedModels()
             hasLoadedInstalledModels = true
         } catch {
+            if !hasLoadedInstalledModels { initialModelCheckFailed = true }
             report(error, context: "Couldn't load installed models")
         }
     }
@@ -423,6 +425,7 @@ final class AppState: ObservableObject {
                 upsert(job, reported: true)
                 startPolling()
             } catch {
+                cancelPendingLoad(modelID: modelID)
                 report(error, context: "Couldn't start download")
             }
         }

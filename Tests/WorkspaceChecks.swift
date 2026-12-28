@@ -42,6 +42,18 @@ struct WorkspaceChecks {
         defaults.removeObject(forKey: WorkspaceTask.storageKey)
         print("PASS: task picker persistence")
 
+        let link = "https://huggingface.co/facebook/mms-tts-tam/tree/main?source=test#files"
+        try expect(ModelCatalogBrowser.searchTerm(link) == "facebook/mms-tts-tam", "Model link to repo ID")
+        try expect(ModelCatalogBrowser.searchTerm("openai/whisper-tiny") == "openai/whisper-tiny", "Bare ID")
+        try expect(ModelCatalogBrowser.searchTerm("speech models") == "speech models", "Plain search")
+        try expect(ModelCatalogBrowser.searchTerm("hf.co/openai/whisper-tiny?ref=demo") == "openai/whisper-tiny", "Short link")
+        for invalid in ["https://example.com/private/file", "file:///Users/test/voice.wav",
+                        "/Users/test/example", "https://huggingface.co/datasets/owner/name",
+                        "example.com/private", "docs/sub/file", "../private", "owner/name?auth=secret"] {
+            try expect(ModelCatalogBrowser.searchTerm(invalid) == nil, "Never forward unrelated links or paths")
+        }
+        print("PASS: model links and search terms")
+
         // Nothing is loaded before the service reports it, so Generate stays disabled.
         try expect(app.loadedModelIDs.isEmpty, "No model should be loaded at launch")
         try expect(app.loadedModel(for: .tts) == nil, "loadedModel(for:) must be nil when nothing is loaded")
@@ -544,6 +556,17 @@ struct WorkspaceChecks {
                    "Deleting all takes deletes their audio")
         try expect(pruned.entries(of: .stt).count == 1, "Deleting takes keeps the transcript")
         print("PASS: history keeps every take until deleted")
+
+        let speech = SpeakSession()
+        let take = speech.makeRequest(model: kokoro)
+        let generated = pruned.addSpeech(id: take.id, text: take.text, modelID: take.modelID,
+                                         voice: take.voice, speed: take.speed,
+                                         result: TTSResult(audioURL: audio[0], sampleRate: 24000,
+                                                           duration: 2, generationSeconds: 1))
+        try expect(SpeakHistoryPane.Row.generating(take).id == SpeakHistoryPane.Row.complete(generated).id,
+                   "Finishing a take keeps the same history row")
+        try expect(speech.makeRequest(model: kokoro).id != take.id, "Repeated text gets a new row")
+        print("PASS: history row identity")
 
         // An unreadable or missing index must never cost the user their audio.
         let fm = FileManager.default

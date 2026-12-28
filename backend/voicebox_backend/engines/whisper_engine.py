@@ -253,10 +253,6 @@ def _merge_words(words: list[dict[str, Any]], max_gap: float = 0.6, max_len: flo
 # - WhisperGenerationMixin.generate takes num_beams, temperature (do_sample = temperature > 0,
 #   which also forces num_beams = 1) and prompt_ids from WhisperProcessor.get_prompt_ids.
 
-_CTC_TYPES = {
-    "wav2vec2", "wav2vec2-bert", "wav2vec2-conformer", "hubert", "wavlm", "data2vec-audio", "sew", "sew-d",
-    "unispeech", "unispeech-sat", "mctct", "parakeet_ctc",
-}
 _SEQ2SEQ_TYPES = {"speech_to_text", "speech-encoder-decoder", "moonshine"}
 
 _TIMESTAMP_HELP = "Show when each part was said. Words gives one entry per word."

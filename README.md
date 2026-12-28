@@ -23,9 +23,9 @@ Text to speech and speech to text that run entirely on your Mac. No cloud, no ac
 
 ## Try models from Hugging Face
 
-Search Hugging Face without leaving VoiceBox, for text to speech or speech to text. Download a model, select **Use**, and try it on your own text or audio.
+Open the model picker and choose **Browse other models…**. Search by name or paste a Hugging Face link or ID like `facebook/mms-tts-tam`. Download a model, select **Use**, and try it on your own text or audio.
 
-The search shows only models that VoiceBox can run, including the Kokoro, MMS, Bark, SpeechT5, Whisper and wav2vec2 families. See [supported models](docs/DEVELOPMENT.md#supported-model-families) for details.
+VoiceBox filters results for [supported speech models](docs/DEVELOPMENT.md#supported-model-families), including Kokoro, MMS, Bark, SpeechT5, Whisper and wav2vec2. Models requiring custom Python code or a different runtime need a separate engine.
 
 ![Choosing a speech model](docs/media/models.png)
 
@@ -38,8 +38,10 @@ The search shows only models that VoiceBox can run, including the Kokoro, MMS, B
 ## Get started
 
 1. [Download VoiceBox](https://github.com/imohanvadivel/voiceBox/releases/latest), unzip it and move it to Applications.
-2. Open it and click **Set Up VoiceBox**. This takes a few minutes and about 3 GB of disk space.
-3. Pick a model, type something and press <kbd>⌘</kbd> <kbd>↩</kbd>.
+2. Open it and click **Set Up VoiceBox**. The speech engine takes a few minutes to install and uses about 1 GB on disk.
+3. Add Kokoro for speech (356 MB), Whisper Tiny for transcription (156 MB), or both. For speech, type something and press <kbd>⌘</kbd> <kbd>↩</kbd>.
+
+**Storage** — Settings → Models shows disk use for the engine, downloads and history. The status bar shows RAM. Ejecting a model frees memory and keeps it on disk. To reclaim disk space, use the model’s menu to delete it.
 
 | Shortcut | Action |
 | --- | --- |

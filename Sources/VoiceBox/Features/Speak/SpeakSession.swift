@@ -20,7 +20,8 @@ final class SpeakSession: ObservableObject {
     }
 
     /// Parameters of one synthesis request.
-    struct Request: Equatable {
+    struct Request: Equatable, Identifiable {
+        let id = UUID()
         var text: String
         var modelID: String
         var modelName: String
@@ -246,13 +247,13 @@ final class SpeakSession: ObservableObject {
     /// Deletes a take's audio and history entry, stopping it first if it's playing.
     func delete(_ entry: HistoryEntry, history: HistoryStore, player: AudioPlayer) {
         if player.isCurrent(entry.audioURL) { player.stop() }
-        withAnimation(Theme.Animation.standard) { history.delete(entry) }
+        history.delete(entry)
     }
 
     /// Deletes every speech take.
     func deleteAllTakes(history: HistoryStore, player: AudioPlayer) {
         if history.entries(of: .tts).contains(where: { player.isCurrent($0.audioURL) }) { player.stop() }
-        withAnimation(Theme.Animation.standard) { history.clear(kind: .tts) }
+        history.clear(kind: .tts)
     }
 
     func cancel() {
@@ -271,7 +272,7 @@ final class SpeakSession: ObservableObject {
         setPhase(needsLoad ? .loadingModel : .generating)
         let saveToHistory = AppSettings.saveToHistory
         let destination: URL = saveToHistory
-            ? history.directory.appendingPathComponent("\(UUID().uuidString).wav")
+            ? history.directory.appendingPathComponent("\(request.id.uuidString).wav")
             : FileManager.default.temporaryDirectory.appendingPathComponent("VoiceBox-\(UUID().uuidString).wav")
         AppPaths.ensureDirectory(destination.deletingLastPathComponent())
         let api = app.api
@@ -305,16 +306,13 @@ final class SpeakSession: ObservableObject {
                 if result.generationSeconds > 0.05, result.duration > 0 {
                     self.realtimeFactorByModel[request.modelID] = result.duration / result.generationSeconds
                 }
-                player.stop()
                 if AppSettings.autoplay { player.play(result.audioURL) } else { player.load(result.audioURL) }
-                // The new take slides in at the top of the history pane, replacing the pending row.
-                withAnimation(Theme.Animation.standard) {
-                    if saveToHistory {
-                        history.addSpeech(text: request.text, modelID: request.modelID, voice: request.voice,
-                                          voiceName: request.voiceName, speed: request.speed, result: result)
-                    }
-                    self.setPhase(.idle)
+                // Keep the pending row's identity. Its contents change in place, even for identical takes.
+                if saveToHistory {
+                    history.addSpeech(id: request.id, text: request.text, modelID: request.modelID, voice: request.voice,
+                                      voiceName: request.voiceName, speed: request.speed, result: result)
                 }
+                self.setPhase(.idle)
             } catch {
                 // A cancelled run was already reset by `cancel()`; a newer run may own the state now.
                 guard let self, !Task.isCancelled, !(error is CancellationError) else { return }

@@ -63,11 +63,20 @@ struct ServiceLifecycleCheck {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: AppPaths.python.path)
         let login = TestLoginService()
         defer { login.cleanup() }
+        try Data().write(to: AppPaths.incompleteSetup)
+        let interrupted = BackendManager(loginService: login)
+        await interrupted.start()
+        try expect(!interrupted.isInstalled && interrupted.status == .notInstalled,
+                   "Partial environment must not start after interrupted setup")
+        try FileManager.default.removeItem(at: AppPaths.incompleteSetup)
         let manager = BackendManager(loginService: login)
         defer { manager.terminateSynchronously() }
 
         await manager.start()
         try expect(manager.status.isReady && !manager.isBackgroundService, "Foreground service did not start: \(manager.status)")
+        let foreground = ServiceRuntime.read()
+        try expect(foreground != nil && foreground?.instanceId == manager.health?.instanceId
+                   && foreground?.port == manager.port, "Startup connected to a different service")
         try await manager.setStartsAtLogin(true)
         try expect(manager.status.isReady && manager.isBackgroundService && manager.startsAtLogin, "Enabling login did not switch to background: \(manager.status)")
         try expect(login.starts == 1, "Unexpected background launch count")

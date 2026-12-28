@@ -126,9 +126,9 @@ final class HistoryStore: ObservableObject {
 
     /// Convenience to record a TTS result.
     @discardableResult
-    func addSpeech(text: String, modelID: String, voice: String?, voiceName: String? = nil, speed: Double?,
+    func addSpeech(id: UUID = UUID(), text: String, modelID: String, voice: String?, voiceName: String? = nil, speed: Double?,
                    result: TTSResult) -> HistoryEntry {
-        let entry = HistoryEntry(kind: .tts, text: text, modelID: modelID, voice: voice, voiceName: voiceName,
+        let entry = HistoryEntry(id: id, kind: .tts, text: text, modelID: modelID, voice: voice, voiceName: voiceName,
                                  audioPath: result.audioURL.path, duration: result.duration, speed: speed)
         add(entry)
         return entry

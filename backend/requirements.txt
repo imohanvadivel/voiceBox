@@ -24,10 +24,8 @@ pip
 
 # Audio / numerics
 numpy>=1.26
-scipy>=1.11
 soundfile>=0.12
-# librosa: high-quality resampling and pitch-preserving speed changes; also decodes formats
-# libsndfile can't. Keep it (dropping it would degrade audio quality and format support).
-librosa>=0.10
+# Use the HQ resampler directly. Time stretching uses the existing PyTorch install.
+soxr>=0.5
 
 # Test-only packages live in requirements-dev.txt.

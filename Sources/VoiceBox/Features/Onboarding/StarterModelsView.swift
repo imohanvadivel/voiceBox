@@ -10,7 +10,7 @@ struct StarterModelsView: View {
     @EnvironmentObject private var app: AppState
     let onFinish: () -> Void
 
-    @State private var started = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     struct Starter: Identifiable {
         let id: String
@@ -22,9 +22,9 @@ struct StarterModelsView: View {
     }
 
     static let starters: [Starter] = [
-        Starter(id: AppSettings.defaultTTSModel, name: "Kokoro", purpose: "Text to speech · natural voices in 8 languages",
+        Starter(id: AppSettings.defaultTTSModel, name: "Kokoro", purpose: "Text to speech · 8 languages",
                 symbol: "waveform", fallbackSize: 355_500_000),
-        Starter(id: "openai/whisper-tiny", name: "Whisper Tiny", purpose: "Speech to text · fast, many languages",
+        Starter(id: "openai/whisper-tiny", name: "Whisper Tiny", purpose: "Speech to text · multilingual",
                 symbol: "text.bubble", fallbackSize: 156_000_000),
     ]
 
@@ -35,6 +35,9 @@ struct StarterModelsView: View {
 
     private var missing: [Starter] { Self.starters.filter { !app.isInstalled($0.id) } }
     private var isDownloading: Bool { Self.starters.contains { app.isDownloading($0.id) != nil } }
+    private var hasSelection: Bool {
+        isDownloading || !app.pendingLoadModelIDs.isEmpty || missing.count < Self.starters.count
+    }
     private var allInstalled: Bool { missing.isEmpty }
 
     private func size(of starter: Starter) -> Int64 {
@@ -43,8 +46,10 @@ struct StarterModelsView: View {
 
     var body: some View {
         OnboardingLayout {
-            VStack(spacing: Theme.Spacing.xxl) {
-                hero
+            VStack(spacing: Theme.Spacing.xl) {
+                OnboardingHeader(title: allInstalled ? "You’re all set" : "Choose your models",
+                                 message: allInstalled ? "Both models are available offline."
+                                     : "Download one or both now. You can add more models later.")
                 DensePanel(padding: 0) {
                     VStack(spacing: 0) {
                         ForEach(Array(Self.starters.enumerated()), id: \.element.id) { index, starter in
@@ -58,35 +63,8 @@ struct StarterModelsView: View {
         }
         .font(Theme.Dense.ui)
         .controlSize(.small)
-        .animation(Theme.Animation.standard, value: allInstalled)
-        .animation(Theme.Animation.standard, value: isDownloading)
-    }
-
-    // MARK: Hero
-
-    private var hero: some View {
-        VStack(spacing: Theme.Spacing.md) {
-            Image(systemName: allInstalled ? "checkmark.circle" : "arrow.down.circle")
-                .font(.system(size: 26, weight: .regular))
-                .foregroundStyle(Color.accentColor)
-                .symbolEffect(.pulse, isActive: isDownloading)
-                .contentTransition(.symbolEffect(.replace))
-                .frame(height: 34)
-                .accessibilityHidden(true)
-            // Title and description read as one unit.
-            VStack(spacing: Theme.Spacing.xs) {
-                Text(allInstalled ? "You're all set" : "Download starter models")
-                    .font(.system(size: 17, weight: .semibold))
-                    .multilineTextAlignment(.center)
-                Text(allInstalled
-                     ? "Both models are downloaded. Type something to hear it, or record a note to transcribe."
-                     : "Two small models to get you started: one reads text aloud, the other transcribes speech.")
-                    .font(Theme.Dense.ui)
-                    .foregroundStyle(Theme.Surface.textSecondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
+        .animation(reduceMotion ? nil : Theme.Animation.swap, value: allInstalled)
+        .animation(reduceMotion ? nil : Theme.Animation.swap, value: hasSelection)
     }
 
     // MARK: Actions
@@ -99,13 +77,14 @@ struct StarterModelsView: View {
                     .buttonStyle(.compactProminent)
                     .controlSize(.large)
                     .keyboardShortcut(.defaultAction)
-            } else if isDownloading || started {
+            } else if hasSelection {
                 Button("Continue", action: onFinish)
                     .buttonStyle(.compactProminent)
                     .controlSize(.large)
                     .keyboardShortcut(.defaultAction)
-                    .help("Start using VoiceBox now. The downloads keep going.")
-                Text("Downloads keep going in the background, and each model loads when it's ready.")
+                    .help("Start using VoiceBox")
+                Text(isDownloading ? "Downloads continue in the background while you use VoiceBox."
+                     : "You can add the other model later.")
                     .font(Theme.Dense.small)
                     .foregroundStyle(Theme.Surface.textTertiary)
                     .multilineTextAlignment(.center)
@@ -124,16 +103,14 @@ struct StarterModelsView: View {
 
     private var downloadTitle: String {
         let total = Format.bytes(missing.reduce(0) { $0 + size(of: $1) })
-        return missing.count == Self.starters.count ? "Download Both (\(total))" : "Download (\(total))"
+        return "Download Both (\(total))"
     }
 
     private func downloadAll() {
-        started = true
         missing.forEach(download)
     }
 
     private func download(_ starter: Starter) {
-        started = true
         guard !app.isInstalled(starter.id), app.isDownloading(starter.id) == nil else { return }
         if let model = app.model(id: starter.id) {
             app.use(model)
@@ -147,10 +124,12 @@ struct StarterModelsView: View {
 /// "Downloaded", or a failure with Retry.
 private struct StarterRow: View {
     @EnvironmentObject private var app: AppState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let starter: StarterModelsView.Starter
     let size: Int64
     let onRetry: () -> Void
 
+    private var requested: Bool { app.pendingLoadModelIDs.values.contains(starter.id) }
     private var job: DownloadJob? { app.isDownloading(starter.id) }
     private var installed: Bool { app.isInstalled(starter.id) }
     private var failure: DownloadJob? {
@@ -172,12 +151,12 @@ private struct StarterRow: View {
                     .lineLimit(1)
             }
             Spacer(minLength: Theme.Spacing.sm)
-            status
+            status.frame(height: 22)
         }
         .padding(.horizontal, Theme.Spacing.lg)
         .padding(.vertical, Theme.Spacing.md + 2)
-        .animation(Theme.Animation.quick, value: installed)
-        .accessibilityElement(children: .combine)
+        .animation(reduceMotion ? nil : Theme.Animation.quick, value: installed)
+        .accessibilityElement(children: .contain)
     }
 
     @ViewBuilder
@@ -202,6 +181,8 @@ private struct StarterRow: View {
                     .help("Cancel download")
                     .accessibilityLabel("Cancel download")
             }
+        } else if requested {
+            ProgressView().controlSize(.mini).accessibilityLabel("Preparing download")
         } else if let failure {
             HStack(spacing: Theme.Spacing.sm) {
                 Text("Couldn't download")
@@ -213,9 +194,13 @@ private struct StarterRow: View {
                     .disabled(!app.isBackendReady)
             }
         } else {
-            Text(Format.bytes(size))
-                .font(Theme.Dense.digits)
-                .foregroundStyle(Theme.Surface.textSecondary)
+            Button(action: onRetry) {
+                Label(Format.bytes(size), systemImage: "arrow.down.circle")
+            }
+            .buttonStyle(.compact)
+            .disabled(!app.isBackendReady)
+            .accessibilityLabel("Download \(starter.name), \(Format.bytes(size))")
+            .help("Download just \(starter.name)")
         }
     }
 }

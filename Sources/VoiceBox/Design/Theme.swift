@@ -29,6 +29,7 @@ enum Theme {
     }
 
     enum Animation {
+        static let swap = SwiftUI.Animation.easeInOut(duration: 0.20)
         static let quick = SwiftUI.Animation.easeOut(duration: 0.15)
         static let standard = SwiftUI.Animation.spring(response: 0.35, dampingFraction: 0.85)
     }

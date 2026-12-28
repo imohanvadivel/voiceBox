@@ -22,6 +22,8 @@ struct TranscribeView: View {
     @AppStorage(SettingsKey.sttTimestamps) private var legacyTimestamps = false
     @AppStorage(TranscribeSettingsKey.translate) private var translate = false
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showPreparation = false
     @State private var showImporter = false
     @State private var isDropTargeted = false
     @FocusState private var focused: Bool
@@ -78,9 +80,18 @@ struct TranscribeView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            inputSection
+            ZStack { inputSection }
                 .frame(maxWidth: .infinity)
                 .frame(height: Self.inputHeight)
+                .animation(reduceMotion ? nil : Theme.Animation.swap, value: session.input?.createdAt)
+                .animation(reduceMotion ? nil : Theme.Animation.swap, value: recorder.isRecording)
+                .task(id: session.phase == .preparing) {
+                    // Short conversions should go straight from chooser to waveform.
+                    showPreparation = false
+                    guard session.phase == .preparing else { return }
+                    try? await Task.sleep(for: .milliseconds(180))
+                    if !Task.isCancelled { showPreparation = true }
+                }
             Hairline()
             controlStrip
             Hairline()
@@ -91,19 +102,18 @@ struct TranscribeView: View {
             }
             if let message = session.errorMessage {
                 PaneNotice(kind: .error, message: message, onDismiss: {
-                    withAnimation(Theme.Animation.quick) { session.errorMessage = nil }
+                    session.errorMessage = nil
                 })
                 .transition(.opacity)
                 Hairline()
             }
-            transcriptPane
+            ZStack { transcriptPane }
+                .animation(reduceMotion ? nil : Theme.Animation.swap, value: session.phase == .transcribing)
+                .animation(reduceMotion ? nil : Theme.Animation.swap, value: session.output != nil)
         }
         .background(Theme.Surface.canvas)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .animation(Theme.Animation.quick, value: session.phase)
-        .animation(Theme.Animation.quick, value: session.input)
-        .animation(Theme.Animation.quick, value: recorder.isRecording)
-        .animation(Theme.Animation.quick, value: session.errorMessage)
+        .animation(reduceMotion ? nil : Theme.Animation.quick, value: session.errorMessage)
         .dropDestination(for: URL.self) { urls, _ in
             handleDrop(urls)
         } isTargeted: { isDropTargeted = $0 && !isBusy }
@@ -159,6 +169,7 @@ struct TranscribeView: View {
                            onReplace: { showImporter = true },
                            onRecordAgain: startRecording,
                            onClear: { session.reset(player: player) })
+                .id(input.createdAt)
                 .overlay {
                     if isDropTargeted {
                         Rectangle().strokeBorder(Color.accentColor, lineWidth: 1)
@@ -168,10 +179,11 @@ struct TranscribeView: View {
                 }
                 .transition(.opacity)
         } else {
-            TranscribeInputChooser(isPreparing: session.phase == .preparing,
+            TranscribeInputChooser(isPreparing: showPreparation,
                                    isDropTargeted: isDropTargeted,
                                    onRecord: startRecording,
                                    onOpen: { showImporter = true })
+                .disabled(isBusy)
                 .transition(.opacity)
         }
     }
@@ -330,8 +342,8 @@ struct TranscribeView: View {
                     Text("Loading…")
                 }
                 .help("Loading \(app.selectedSTTModel?.name ?? "the model") before transcribing")
-            } else if session.phase == .preparing {
-                Text("Opening audio…")
+            } else if showPreparation && session.input != nil {
+                ProgressView().controlSize(.mini).help("Opening audio…")
             } else if let input = session.input, let duration = input.duration {
                 Text(Format.duration(duration))
                     .help("\(input.displayName) · \(Format.duration(duration)) long")
@@ -358,12 +370,14 @@ struct TranscribeView: View {
                         .font(Theme.Dense.ui)
                         .foregroundStyle(Theme.Surface.textSecondary)
                 } else {
-                    Text("The transcript appears here.")
+                    Text(session.input == nil ? "The transcript appears here." : "Audio ready")
+                        .font(Theme.Dense.uiMedium)
+                        .foregroundStyle(Theme.Surface.textSecondary)
+                    Text(session.input == nil ? "Record (⌘R) or open an audio file (⌘O)."
+                         : activeModel == nil ? "Choose a transcription model to continue."
+                         : "Press Transcribe (⌘↩) to start.")
                         .font(Theme.Dense.ui)
-                        .foregroundStyle(Theme.Surface.textTertiary)
-                    Text("Record (⌘R) or drop an audio file, then Transcribe (⌘↩).")
-                        .font(Theme.Dense.small)
-                        .foregroundStyle(Theme.Surface.textTertiary)
+                        .foregroundStyle(Theme.Surface.textSecondary)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

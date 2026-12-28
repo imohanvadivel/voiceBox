@@ -10,37 +10,42 @@ import SwiftUI
 struct RootView: View {
     @EnvironmentObject private var app: AppState
     @EnvironmentObject private var backend: BackendManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var titleBar = TitleBarMetrics()
     @AppStorage(SettingsKey.starterModelsSeen) private var starterModelsSeen = false
     /// Decided once the installed models are known, so finishing a download doesn't hide the screen.
-    @State private var showsStarterModels = false
+    private enum StarterDecision { case waiting, show, finished }
+    @State private var starters: StarterDecision = .waiting
 
     var body: some View {
         VStack(spacing: 0) {
-            TitleBar(metrics: titleBar, showsWorkspaceControls: !needsSetup && !showsStarterModels)
+            TitleBar(metrics: titleBar, showsWorkspaceControls: screen == .workspace)
             Hairline()
-            // Backgrounds below don't extend into the title-bar safe area, so they can't paint
-            // over the title-bar row.
-            if needsSetup {
-                SetupView()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Theme.Surface.canvas, ignoresSafeAreaEdges: [])
-            } else if showsStarterModels {
-                StarterModelsView {
-                    starterModelsSeen = true
-                    withAnimation(Theme.Animation.standard) { showsStarterModels = false }
+            ZStack {
+                switch screen {
+                case .setup: SetupView()
+                case .starters:
+                    StarterModelsView {
+                        if app.installedTTSModels.isEmpty && app.pendingLoadModelIDs[.tts] == nil,
+                           !app.installedSTTModels.isEmpty || app.pendingLoadModelIDs[.stt] != nil {
+                            app.selectedTask = .stt
+                        }
+                        starterModelsSeen = true
+                        starters = .finished
+                    }
+                case .workspace:
+                    VStack(spacing: 0) {
+                        ServiceNoticeBar()
+                        WorkspaceContent()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        StatusBar()
+                    }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Theme.Surface.canvas, ignoresSafeAreaEdges: [])
-                .transition(.opacity)
-            } else {
-                ServiceNoticeBar()
-                WorkspaceContent()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Theme.Surface.canvas, ignoresSafeAreaEdges: [])
-                StatusBar()
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Theme.Surface.canvas, ignoresSafeAreaEdges: [])
         }
+        .animation(reduceMotion ? nil : Theme.Animation.swap, value: screen)
         .ignoresSafeArea(.container, edges: .top)
         .modifier(HiddenToolbarBackground())
         .background(Theme.Surface.chrome)
@@ -68,20 +73,30 @@ struct RootView: View {
     }
 
     private func decideStarterModels() {
-        guard !starterModelsSeen, !showsStarterModels, app.isBackendReady, app.hasLoadedInstalledModels else { return }
+        guard !starterModelsSeen, starters == .waiting, app.isBackendReady, app.hasLoadedInstalledModels else { return }
         if StarterModelsView.hasModelsForBothTasks(app) {
+            starters = .finished
             starterModelsSeen = true
         } else {
-            showsStarterModels = true
+            starters = .show
         }
     }
 
-    private var needsSetup: Bool {
-        switch app.backendStatus {
-        case .notInstalled, .installing: return true
-        case .failed: return !backend.isInstalled || backend.isSettingUp
-        default: return backend.isSettingUp
+    private enum Screen { case setup, starters, workspace }
+
+    private var screen: Screen {
+        // Use the service state directly here. AppState mirrors it a run-loop turn later.
+        switch backend.status {
+        case .notInstalled, .installing: return .setup
+        case .failed where !backend.isInstalled: return .setup
+        case .starting, .ready:
+            // Keep the installer visible until the model list decides the next step.
+            if starters == .waiting && !starterModelsSeen && !backend.setupLog.isEmpty && !app.initialModelCheckFailed {
+                return .setup
+            }
+        default: break
         }
+        return starters == .show ? .starters : .workspace
     }
 }
 
@@ -134,14 +149,16 @@ private struct TitleBar: View {
 
 private struct WorkspaceContent: View {
     @EnvironmentObject private var app: AppState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Group {
+        ZStack {
             switch app.selectedTask {
             case .tts: SpeakView()
             case .stt: TranscribeView()
             }
         }
+        .animation(reduceMotion ? nil : Theme.Animation.quick, value: app.selectedTask)
         .background {
             // Clicking empty space ends text editing so Space controls playback.
             Color.clear
@@ -151,7 +168,7 @@ private struct WorkspaceContent: View {
     }
 }
 
-/// Slim full-width notice under the title bar while the service is starting, stopped or failed.
+/// Slim full-width notice under the title bar while the service is stopped or failed.
 private struct ServiceNoticeBar: View {
     @EnvironmentObject private var app: AppState
     @EnvironmentObject private var backend: BackendManager
@@ -160,11 +177,7 @@ private struct ServiceNoticeBar: View {
         if let notice {
             VStack(spacing: 0) {
                 HStack(spacing: Theme.Spacing.sm) {
-                    if notice.busy {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: notice.symbol).foregroundStyle(notice.color)
-                    }
+                    Image(systemName: notice.symbol).foregroundStyle(notice.color)
                     Text(notice.message)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -191,7 +204,6 @@ private struct ServiceNoticeBar: View {
         let message: String
         let symbol: String
         let color: Color
-        var busy = false
         var actionTitle: String?
         var action: () -> Void = {}
     }
@@ -199,7 +211,8 @@ private struct ServiceNoticeBar: View {
     private var notice: Notice? {
         switch app.backendStatus {
         case .starting:
-            return Notice(message: "Starting the local LLM service…", symbol: "hourglass", color: .accentColor, busy: true)
+            // Startup is already shown in the persistent status bar.
+            return nil
         case .stopped:
             return Notice(message: "The local LLM service is stopped.", symbol: "pause.circle.fill",
                           color: Theme.Colors.warning, actionTitle: "Start") { backend.startIfNeeded() }
@@ -325,7 +338,7 @@ private struct StatusBar: View {
             }
             if let memory, app.isBackendReady {
                 // Labelled, since it covers every loaded model, not just this task's.
-                Text("Service \(Format.bytes(memory))")
+                Text("RAM \(Format.bytes(memory))")
                     .font(Theme.Dense.digits)
                     .foregroundStyle(Theme.Surface.textTertiary)
                     .help("Memory used by the local LLM service, including every loaded model")
@@ -336,7 +349,7 @@ private struct StatusBar: View {
     }
 
     private var hints: [String] {
-        let play = player.hasAudio ? ["Space Play"] : []
+        let play = player.hasAudio ? [player.isPlaying ? "Space Pause" : "Space Play"] : []
         switch app.selectedTask {
         case .tts: return play
         case .stt: return play + ["⌘R Record"]

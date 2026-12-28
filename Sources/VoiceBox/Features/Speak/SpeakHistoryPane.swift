@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 ///
 /// - Generating: an animated row at the top — a stop button and a placeholder waveform that fills
 ///   left to right with the estimated progress (while a released model reloads, a highlight sweeps
-///   the empty bars). The finished take then slides in where it was.
+///   the empty bars). The finished take replaces it in place.
 /// - Each take: play/pause, its waveform (click or drag to scrub) and time; the start of its text;
 ///   model, voice and speed, with its age, or Download and Delete while hovered or playing.
 /// - No takes yet: a one-line hint.
@@ -22,6 +22,7 @@ struct SpeakHistoryPane: View {
     @EnvironmentObject private var history: HistoryStore
     @EnvironmentObject private var player: AudioPlayer
     @ObservedObject private var session = SpeakSession.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var confirmingClear = false
     @State private var exportError: String?
 
@@ -31,10 +32,8 @@ struct SpeakHistoryPane: View {
         VStack(spacing: 0) {
             header
             Hairline()
-            if takes.isEmpty && pending == nil {
-                emptyState
-            } else {
-                list
+            list.overlay {
+                if takes.isEmpty && pending == nil { emptyState }
             }
             if let exportError {
                 PaneNotice(kind: .error, message: exportError, onDismiss: { self.exportError = nil })
@@ -44,9 +43,12 @@ struct SpeakHistoryPane: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Theme.Surface.canvas)
         .background(downloadShortcut)
-        .animation(.easeInOut(duration: 0.25), value: pending == nil)
         .confirmationDialog("Delete all \(takes.count) takes?", isPresented: $confirmingClear) {
-            Button("Delete All", role: .destructive) { session.deleteAllTakes(history: history, player: player) }
+            Button("Delete All", role: .destructive) {
+                withAnimation(reduceMotion ? nil : Theme.Animation.standard) {
+                    session.deleteAllTakes(history: history, player: player)
+                }
+            }
         } message: {
             Text("Their audio files are deleted. Downloaded copies are not affected.")
         }
@@ -117,26 +119,50 @@ struct SpeakHistoryPane: View {
 
     // MARK: List
 
+    enum Row: Identifiable {
+        case generating(SpeakSession.Request)
+        case complete(HistoryEntry)
+
+        var id: UUID {
+            switch self {
+            case .generating(let request): request.id
+            case .complete(let entry): entry.id
+            }
+        }
+    }
+
+    private var rows: [Row] {
+        var rows = takes.map(Row.complete)
+        if let pending, rows.first?.id != pending.id { rows.insert(.generating(pending), at: 0) }
+        return rows
+    }
+
     private var list: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 0) {
                     Color.clear.frame(height: 0).id(Self.topID)
-                    if let pending {
-                        PendingTakeRow(request: pending, isLoadingModel: isLoadingModel, startedAt: startedAt,
-                                       expectedSeconds: expectedSeconds, onCancel: onCancel)
-                            .transition(.opacity)
-                    }
-                    ForEach(takes) { entry in
-                        TakeRow(entry: entry, onSave: { save(entry) })
-                            .transition(.asymmetric(insertion: .move(edge: .top).combined(with: .opacity),
-                                                    removal: .opacity))
+                    ForEach(rows) { row in
+                        ZStack {
+                            switch row {
+                            case .generating(let request):
+                                PendingTakeRow(request: request, isLoadingModel: isLoadingModel, startedAt: startedAt,
+                                               expectedSeconds: expectedSeconds, onCancel: onCancel)
+                                    .transition(.opacity)
+                            case .complete(let entry):
+                                TakeRow(entry: entry, onSave: { save(entry) })
+                                    .transition(.opacity)
+                            }
+                        }
+                        .transition(.opacity)
                     }
                 }
+                .animation(reduceMotion ? nil : Theme.Animation.swap, value: pending?.id)
             }
-            // A new generation starts at the top, so its animation is in view.
-            .onChange(of: pending == nil) { _, idle in
-                if !idle { withAnimation(Theme.Animation.standard) { proxy.scrollTo(Self.topID, anchor: .top) } }
+            // Scroll once at the start. Finishing the take must never move the viewport.
+            .onChange(of: pending?.id) { _, id in
+                guard id != nil else { return }
+                withAnimation(reduceMotion ? nil : Theme.Animation.swap) { proxy.scrollTo(Self.topID, anchor: .top) }
             }
         }
     }
@@ -185,6 +211,7 @@ struct SpeakHistoryPane: View {
         static let width: CGFloat = 300
         static let headerHeight: CGFloat = 34
         static let control: CGFloat = 26
+        static let timeWidth: CGFloat = 68
         static let waveformHeight: CGFloat = 24
         static let barWidth: CGFloat = 2
         static let barSpacing: CGFloat = 1.5
@@ -237,6 +264,7 @@ private struct PendingTakeRow: View {
                         .font(Theme.Dense.digits)
                         .foregroundStyle(Theme.Surface.textSecondary)
                         .fixedSize()
+                        .frame(minWidth: SpeakHistoryPane.Metrics.timeWidth, alignment: .trailing)
                 }
             }
             Text(request.text)
@@ -351,7 +379,12 @@ private struct TakeRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var peaks: [Float] = []
     @State private var hovering = false
-    @State private var reveal: CGFloat = 1
+
+    private func deleteTake() {
+        withAnimation(reduceMotion ? nil : Theme.Animation.standard) {
+            session.delete(entry, history: history, player: player)
+        }
+    }
 
     private var url: URL { entry.audioURL ?? URL(fileURLWithPath: "/dev/null") }
     private var isCurrent: Bool { player.isCurrent(url) }
@@ -391,7 +424,7 @@ private struct TakeRow: View {
                         .buttonStyle(ToolbarIconButtonStyle(size: 20))
                         .help("Download as a WAV file")
                         .accessibilityLabel("Download")
-                    Button { session.delete(entry, history: history, player: player) } label: {
+                    Button { deleteTake() } label: {
                         Image(systemName: "trash")
                     }
                     .buttonStyle(ToolbarIconButtonStyle(size: 20))
@@ -424,14 +457,9 @@ private struct TakeRow: View {
             Button("Download…", action: onSave)
             Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
             Divider()
-            Button("Delete", role: .destructive) { session.delete(entry, history: history, player: player) }
+            Button("Delete", role: .destructive) { deleteTake() }
         }
         .task(id: url) { peaks = await TakePeaks.peaks(for: url) }
-        .onAppear {
-            guard !reduceMotion, Date().timeIntervalSince(entry.createdAt) < 1 else { return }
-            reveal = 0
-            withAnimation(.easeOut(duration: 0.5).delay(0.1)) { reveal = 1 }
-        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Take: \(entry.text.prefix(80))")
     }
@@ -444,10 +472,6 @@ private struct TakeRow: View {
             player.seek(toProgress: fraction)
         }
         .frame(height: SpeakHistoryPane.Metrics.waveformHeight)
-        // Fresh takes sweep in from the left, continuing the generation fill.
-        .mask(alignment: .leading) {
-            GeometryReader { geo in Rectangle().frame(width: geo.size.width * reveal) }
-        }
         .help("Click or drag to scrub")
     }
 
@@ -456,6 +480,7 @@ private struct TakeRow: View {
             .font(Theme.Dense.digits)
             .foregroundStyle(Theme.Surface.textSecondary)
             .fixedSize()
+            .frame(minWidth: SpeakHistoryPane.Metrics.timeWidth, alignment: .trailing)
     }
 
     /// Model, voice and non-default speed.

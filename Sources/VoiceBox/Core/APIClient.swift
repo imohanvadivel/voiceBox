@@ -70,7 +70,7 @@ final class APIClient: @unchecked Sendable {
         }
         if let cursor { query.append(URLQueryItem(name: "cursor", value: cursor)) }
         let r: ModelsResponse = try await get("models/catalog", query: query, timeout: 30)
-        return CatalogResult(models: r.models, offline: r.offline ?? false, nextCursor: r.nextCursor)
+        return CatalogResult(models: r.models, offline: r.offline ?? false, nextCursor: r.nextCursor, notice: r.notice)
     }
 
     func voices(modelID: String) async throws -> VoicesResponse {

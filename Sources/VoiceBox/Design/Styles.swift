@@ -37,7 +37,7 @@ private struct CompactButtonBody: View {
         switch controlSize {
         case .mini: return 18
         case .small: return 20
-        case .large, .extraLarge: return 26
+        case .large, .extraLarge: return 34
         default: return 22
         }
     }
@@ -62,7 +62,7 @@ private struct CompactButtonBody: View {
             .font(prominent ? Theme.Dense.uiMedium : Theme.Dense.ui)
             .lineLimit(1)
             .foregroundStyle(foreground)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, controlSize == .large ? 20 : 8)
             .frame(minHeight: height)
             .background(RoundedRectangle(cornerRadius: Theme.Radius.xs, style: .continuous).fill(fill))
             .overlay {
@@ -187,7 +187,7 @@ private struct TaskTabBody: View {
 
     var body: some View {
         configuration.label
-            .font(isSelected ? Theme.Dense.uiMedium : Theme.Dense.ui)
+            .font(Theme.Dense.uiMedium)
             .foregroundStyle(isSelected || hovering ? Theme.Surface.textPrimary : Theme.Surface.textSecondary)
             .padding(.horizontal, 10)
             .frame(height: 24)
